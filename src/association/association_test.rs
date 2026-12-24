@@ -9480,3 +9480,40 @@ fn test_last_chunk_of_a_burst_sets_the_immediate_bit() {
     a.outbound_queue.mark_all_to_retransmit();
     assert_eq!(i_bits(&mut a), [false, false, true]);
 }
+
+#[test]
+fn test_t3_backoff_lasts_until_the_next_rtt_measurement() -> Result<()> {
+    let mut now = Instant::now();
+    let mut a = association_with_inflight_data(0, now);
+    a.max_payload_size = 1200;
+    a.max_send_message_size = 1200;
+    a.create_stream(1, false, PayloadProtocolIdentifier::Binary);
+    a.rto_mgr.set_new_rtt(10);
+    a.timers.start(Timer::T3RTX, now, a.rto_mgr.get_rto());
+
+    // Each expiry doubles the timeout once.
+    for timeout in [1000, 2000, 4000] {
+        now += Duration::from_millis(timeout);
+        assert_eq!(a.timers.get(Timer::T3RTX), Some(now));
+        a.handle_timeout(now);
+        assert!(!a.gather_outbound(now).0.is_empty());
+    }
+
+    // Only retransmitted DATA is acknowledged, which measures nothing.
+    let ack = |cumulative_tsn_ack| ChunkSelectiveAck {
+        cumulative_tsn_ack,
+        advertised_receiver_window_credit: 10_000,
+        ..Default::default()
+    };
+    a.handle_sack(&ack(3), now)?;
+    assert_eq!(a.timers.get(Timer::T3RTX), None);
+    a.stream(1)?.write(b"new")?;
+    assert_eq!(a.gather_outbound(now).0.len(), 1);
+    let backed_off = now + Duration::from_millis(8000);
+    assert_eq!(a.timers.get(Timer::T3RTX), Some(backed_off));
+
+    // New DATA measures the round trip again and ends the backoff.
+    a.handle_sack(&ack(4), now + Duration::from_millis(10))?;
+    assert_eq!(a.rto_mgr.get_rto(), 1000);
+    Ok(())
+}

@@ -17,6 +17,7 @@
   * Detect lost DATA by time, also in small flights and among retransmissions (RACK)
   * Probe for lost DATA at the end of a flight before T3-rtx expires (TLP)
   * Probe small messages in a row by measuring the RTT with early probes
+  * Keep the T3-rtx backoff until a new RTT measurement
 
 # 0.11.0
 

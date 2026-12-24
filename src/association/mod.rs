@@ -4636,6 +4636,7 @@ impl Association {
             Timer::T3RTX => {
                 self.stats.inc_t3timeouts();
                 self.cancel_loss_probe();
+                self.rto_mgr.backoff();
 
                 // RFC 4960 sec 6.3.3
                 //  E1)  For the destination address for which the timer expires, adjust
