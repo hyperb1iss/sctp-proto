@@ -13,6 +13,7 @@
   * Keep the RTO above the RTT on paths with a steady RTT
   * Send one packet after a T3-rtx timeout, then slow start
   * Fast retransmit every marked DATA chunk as cwnd allows
+  * Ask for an immediate SACK at the end of each burst of DATA
 
 # 0.11.0
 

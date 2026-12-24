@@ -4275,7 +4275,15 @@ impl Association {
     /// bundle_data_chunks_into_packets packs DATA chunks into packets. It tries to bundle
     /// DATA chunks into a packet so long as the resulting packet size does not exceed
     /// the path MTU.
-    fn bundle_data_chunks_into_packets(&self, chunks: Vec<ChunkPayloadData>) -> Vec<Packet> {
+    ///
+    /// `chunks` ends a burst: nothing else is queued, or cwnd or rwnd holds it back. Waiting
+    /// for a delayed SACK would only leave the sender idle, so the last chunk sets the I bit
+    /// (RFC 9260 section 6.1).
+    fn bundle_data_chunks_into_packets(&self, mut chunks: Vec<ChunkPayloadData>) -> Vec<Packet> {
+        if let Some(last) = chunks.last_mut() {
+            last.immediate_sack = true;
+        }
+
         let mut packets = vec![];
         let mut chunks_to_send = vec![];
         let mut bytes_in_packet = COMMON_HEADER_SIZE;

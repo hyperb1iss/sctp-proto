@@ -4204,9 +4204,6 @@ fn test_data_outside_the_inbound_stream_count_gets_an_error_chunk() -> Result<()
     let [(4, tsn)] = sent[..] else {
         panic!("expected one DATA chunk on stream 4, got {sent:?}");
     };
-    // The ERROR chunk leaves at once, the SACK when the ack timer fires.
-    pair.drive_server();
-    pair.time = pair.server.next_wakeup().expect("ack timer");
     pair.drive_server();
 
     let mut causes = vec![];

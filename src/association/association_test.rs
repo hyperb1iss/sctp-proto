@@ -7221,7 +7221,7 @@ fn test_write_never_queues_data_without_user_data() -> Result<()> {
     let chunks = outbound_chunk_bytes(&packets[0])?;
     assert_eq!(
         chunks[..4],
-        [0, 3, 0, 17],
+        [0, 0b1011, 0, 17],
         "an empty WebRTC message leaves as one unfragmented DATA chunk with Length = 17"
     );
     Ok(())
@@ -9450,4 +9450,33 @@ fn test_fast_retransmission_of_the_first_chunk_restarts_t3() -> Result<()> {
     assert_eq!(a.stats.get_num_t3timeouts(), 0);
     assert_eq!(a.cwnd, 6 * 1200);
     Ok(())
+}
+
+/// RFC 9260 section 6.1: the last chunk of a burst asks for an immediate SACK.
+#[test]
+fn test_last_chunk_of_a_burst_sets_the_immediate_bit() {
+    let i_bits = |a: &mut Association| -> Vec<bool> {
+        let packets = a.gather_outbound(Instant::now()).0;
+        let packets = packets.iter().map(|raw| Packet::unmarshal(raw).unwrap());
+        let i_bit = |p: Packet| {
+            let data = p.chunks[0].as_any().downcast_ref::<ChunkPayloadData>();
+            data.unwrap().immediate_sack
+        };
+        packets.map(i_bit).collect()
+    };
+    // Room for all three chunks, then for two by cwnd, then for two by rwnd.
+    for (cwnd, rwnd, sent) in [(9000, 9000, 3), (2500, 9000, 2), (9000, 2500, 2)] {
+        let mut a = association_with_full_window(1, Instant::now());
+        a.max_send_message_size = 3600;
+        a.stream(1).unwrap().write(&[0; 3600]).unwrap();
+        a.cwnd = 1200 + cwnd;
+        a.rwnd = rwnd;
+        let expected: Vec<bool> = (1..=sent).map(|i| i == sent).collect();
+        assert_eq!(i_bits(&mut a), expected, "cwnd={cwnd} rwnd={rwnd}");
+    }
+
+    // Retransmissions follow the same rule.
+    let mut a = association_with_full_window(3, Instant::now());
+    a.outbound_queue.mark_all_to_retransmit();
+    assert_eq!(i_bits(&mut a), [false, false, true]);
 }
