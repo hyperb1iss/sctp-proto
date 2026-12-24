@@ -109,6 +109,8 @@ pub struct ChunkPayloadData {
     pub(crate) message_id: u64,
     pub(crate) abandoned: bool,
 
+    /// When this chunk was first sent
+    pub(crate) first_sent: Option<Instant>,
     /// When this chunk was last sent
     pub(crate) since: Option<Instant>,
     /// Partial-reliability parameters used only by sender
@@ -142,6 +144,7 @@ impl Default for ChunkPayloadData {
             miss_indicator: 0,
             message_id: 0,
             abandoned: false,
+            first_sent: None,
             since: None,
             reliability: None,
             deadline: None,
@@ -224,6 +227,7 @@ impl Chunk for ChunkPayloadData {
             miss_indicator: 0,
             message_id: 0,
             abandoned: false,
+            first_sent: None,
             since: None,
             reliability: None,
             deadline: None,

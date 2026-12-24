@@ -61,12 +61,15 @@ use std::collections::HashMap;
 use std::time::Instant;
 use thiserror::Error;
 
+mod data_delivery;
 mod loss_recovery;
 mod spurious_timeout;
 pub(crate) mod state;
 pub(crate) mod stats;
 pub(crate) mod stream;
 mod timer;
+
+pub use data_delivery::DataDelivery;
 
 #[cfg(test)]
 mod association_test;
@@ -251,6 +254,7 @@ pub struct Association {
     rack: loss_recovery::Rack,
     loss_probe: loss_recovery::LossProbe,
     spurious_timeout: spurious_timeout::SpuriousTimeout,
+    delivery_reports: data_delivery::DeliveryReports,
     // When Fast Recovery last reduced cwnd.
     cwnd_reduced_at: Option<Instant>,
     will_retransmit_reconfig: bool,
@@ -391,6 +395,7 @@ impl Default for Association {
             rack: Default::default(),
             loss_probe: Default::default(),
             spurious_timeout: Default::default(),
+            delivery_reports: Default::default(),
             cwnd_reduced_at: None,
             will_retransmit_reconfig: false,
 
@@ -516,6 +521,8 @@ impl Association {
                 config.max_data_retransmits(),
                 config.rto_max_ms(),
             ),
+
+            delivery_reports: data_delivery::DeliveryReports::new(config.data_delivery_reports()),
 
             mtu,
             cwnd,
@@ -3272,6 +3279,8 @@ impl Association {
                     self.rack.on_delivery(&c, now);
                 }
                 if !c.credit_released && !c.abandoned {
+                    self.delivery_reports
+                        .on_delivery(&c, d, self.loss_probe.tsn(), now);
                     let n_bytes_acked = c.user_data.len() as i64;
 
                     // Sum the number of bytes acknowledged per stream
@@ -3341,6 +3350,10 @@ impl Association {
                 if let Some(c) = self.outbound_queue.get(tsn) {
                     if !is_acked && !c.abandoned {
                         self.rack.on_delivery(c, now);
+                        if n_bytes_acked > 0 {
+                            self.delivery_reports
+                                .on_delivery(c, d, self.loss_probe.tsn(), now);
+                        }
                         // Sum the number of bytes acknowledged per stream
                         if !self
                             .streams

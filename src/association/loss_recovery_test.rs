@@ -521,3 +521,129 @@ fn cumulative_sack(cumulative_tsn_ack: u32) -> ChunkSelectiveAck {
         ..Default::default()
     }
 }
+
+fn reports_on(count: u32) -> Result<(Association, Instant)> {
+    let (mut a, now) = flight_with_measured_rtt(count)?;
+    a.delivery_reports = data_delivery::DeliveryReports::new(true);
+    Ok((a, now))
+}
+
+#[test]
+fn test_data_delivery_reports_count_lost_transmissions() -> Result<()> {
+    let (mut a, start) = reports_on(3)?;
+    let first_sent = start - RTT;
+    let resent = start + REORDERING_WINDOW;
+    a.handle_sack(&gap_sack(1, 3, 3), start)?;
+    a.handle_timeout(resent);
+    assert_eq!(sent_tsns(&mut a, resent), [[2], [3]]);
+    let acked = resent + RTT;
+    let sack = ChunkSelectiveAck {
+        duplicate_tsn: vec![3],
+        ..cumulative_sack(4)
+    };
+    a.handle_sack(&sack, acked)?;
+
+    let report = |last_sent, acked_at, lost_transmissions| {
+        Some(DataDelivery {
+            first_sent,
+            last_sent,
+            acked_at,
+            bytes: 1200,
+            lost_transmissions,
+        })
+    };
+    assert_eq!(a.poll_data_delivery(), report(first_sent, start, 0));
+    assert_eq!(a.poll_data_delivery(), report(resent, acked, 1));
+    // The duplicate shows that this one was not lost, only late.
+    assert_eq!(a.poll_data_delivery(), report(resent, acked, 0));
+    assert_eq!(a.poll_data_delivery(), None);
+    Ok(())
+}
+
+/// The report for a probe comes once the duplicate report had time to arrive, even when
+/// nothing else is sent.
+#[test]
+fn test_data_delivery_report_waits_for_the_verdict_on_a_loss_probe() -> Result<()> {
+    for needed in [true, false] {
+        let (mut a, _) = reports_on(1)?;
+        a.cwnd = 12_000;
+        let (at, _) = probe(&mut a);
+        let acked = at + RTT;
+        let mut sack = cumulative_sack(2);
+        a.handle_sack(&sack, acked)?;
+        assert_eq!(a.poll_data_delivery(), None);
+
+        if needed {
+            let (verdict, sent) = probe(&mut a);
+            assert_eq!(verdict, acked + 3 * RTT + REORDERING_WINDOW);
+            assert!(sent.is_empty());
+        } else {
+            sack.duplicate_tsn = vec![2];
+            a.handle_sack(&sack, acked + RTT)?;
+        }
+        let report = a.poll_data_delivery().expect("report");
+        assert_eq!((report.last_sent, report.acked_at), (at, acked));
+        assert_eq!(report.lost_transmissions, u32::from(needed));
+        assert_eq!(a.cwnd, if needed { 6000 } else { 12_000 });
+    }
+    Ok(())
+}
+
+/// T3-rtx ends the wait, so that a later SACK cannot change the report.
+#[test]
+fn test_t3_releases_the_data_delivery_report_of_a_loss_probe() -> Result<()> {
+    let (mut a, _) = reports_on(1)?;
+    let (at, _) = probe(&mut a);
+    a.handle_sack(&cumulative_sack(2), at + RTT)?;
+    write_and_send(&mut a, at + RTT);
+    a.on_retransmission_timeout(Timer::T3RTX, 1);
+    assert_eq!(
+        a.poll_data_delivery().map(|r| r.lost_transmissions),
+        Some(1)
+    );
+    Ok(())
+}
+
+#[test]
+fn test_data_delivery_reports_are_off_by_default() -> Result<()> {
+    let (mut a, _) = flight_with_measured_rtt(1)?;
+    assert_eq!(a.poll_data_delivery(), None);
+    let config = TransportConfig::default().with_data_delivery_reports(true);
+    assert!(config.data_delivery_reports());
+    assert!(!TransportConfig::default().data_delivery_reports());
+    Ok(())
+}
+
+/// One duplicate report rules out one loss, also when it arrives with the acknowledgement.
+#[test]
+fn test_data_delivery_report_of_a_probed_retransmission() -> Result<()> {
+    let (mut a, _) = reports_on(1)?;
+    a.outbound_queue.get_mut(2).unwrap().nsent = 2;
+    let (at, _) = probe(&mut a);
+    let sack = ChunkSelectiveAck {
+        duplicate_tsn: vec![2],
+        ..cumulative_sack(2)
+    };
+    a.handle_sack(&sack, at + RTT)?;
+    assert_eq!(
+        a.poll_data_delivery().map(|r| r.lost_transmissions),
+        Some(1)
+    );
+    Ok(())
+}
+
+/// A peer may take back a Gap Ack Block and acknowledge the chunk again later.
+#[test]
+fn test_data_delivery_is_reported_once() -> Result<()> {
+    let (mut a, now) = reports_on(3)?;
+    a.handle_sack(&gap_sack(1, 3, 3), now)?;
+    assert!(a.poll_data_delivery().is_some());
+    a.handle_sack(&cumulative_sack(1), now)?;
+    a.handle_sack(&gap_sack(1, 3, 3), now)?;
+    assert_eq!(a.poll_data_delivery(), None);
+    a.handle_sack(&cumulative_sack(1), now)?;
+    a.handle_sack(&cumulative_sack(4), now)?;
+    let reports = core::iter::from_fn(|| a.poll_data_delivery());
+    assert_eq!(reports.count(), 2);
+    Ok(())
+}

@@ -60,6 +60,10 @@ pub struct TransportConfig {
     /// Default: 60000
     rto_max_ms: u64,
 
+    /// Whether to report the delivery of each DATA chunk.
+    /// Default: false
+    data_delivery_reports: bool,
+
     /// SCTP source port when this endpoint initiates the association.
     ///
     /// Default: [`DEFAULT_SCTP_PORT`]
@@ -84,6 +88,7 @@ impl Default for TransportConfig {
             rto_initial_ms: RTO_INITIAL,
             rto_min_ms: RTO_MIN,
             rto_max_ms: RTO_MAX,
+            data_delivery_reports: false,
             local_port: DEFAULT_SCTP_PORT,
             remote_port: DEFAULT_SCTP_PORT,
         }
@@ -182,6 +187,16 @@ impl TransportConfig {
         self
     }
 
+    /// Queue a [`DataDelivery`](crate::DataDelivery) for each DATA chunk that the peer
+    /// acknowledges, so that congestion control for the whole path can count SCTP traffic.
+    /// Turn this on only if you call
+    /// [`Association::poll_data_delivery`](crate::Association::poll_data_delivery) until it
+    /// returns `None`, or the queue keeps growing.
+    pub fn with_data_delivery_reports(mut self, value: bool) -> Self {
+        self.data_delivery_reports = value;
+        self
+    }
+
     /// Set the SCTP source port used when initiating an association.
     /// A zero port is rejected by [`crate::Endpoint::connect`].
     pub fn with_local_port(mut self, value: u16) -> Self {
@@ -214,6 +229,10 @@ impl TransportConfig {
 
     pub(crate) fn rto_max_ms(&self) -> u64 {
         self.rto_max_ms
+    }
+
+    pub(crate) fn data_delivery_reports(&self) -> bool {
+        self.data_delivery_reports
     }
 
     pub(crate) fn local_port(&self) -> u16 {

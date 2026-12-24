@@ -98,6 +98,7 @@ impl OutboundQueue {
         let mut chunk = self.pending.pop(c.beginning_fragment, c.unordered)?;
         chunk.tsn = *next_tsn;
         *next_tsn = next_tsn.wrapping_add(1);
+        chunk.first_sent = Some(now);
         chunk.since = Some(now);
         chunk.nsent = 1;
         self.push_inflight(chunk.clone());

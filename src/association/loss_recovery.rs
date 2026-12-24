@@ -224,26 +224,19 @@ impl Association {
     /// T3-rtx, so it is probed as well. The I bit on the last chunk of a burst makes an
     /// allowance for a delayed SACK unnecessary.
     pub(super) fn schedule_loss_probe(&mut self, now: Instant) {
-        self.timers.stop(Timer::Probe);
-        if self.loss_probe_candidate(now).is_none() {
-            return;
-        }
         let timeout = Duration::from_millis(2 * self.rto_mgr.srtt).max(MIN_PROBE_TIMEOUT);
+        let next = self.loss_probe_candidate(now).map(|_| now + timeout);
+        // If the last probe was not needed, the duplicate report for it follows the
+        // acknowledgement by about the time between the two transmissions.
+        let last = self.loss_probe.last.as_ref();
+        let verdict =
+            last.and_then(|last| Some(last.acked? + last.lead + self.reordering_window()));
         // Section 7.2: "if the time at which an RTO would fire [...] is sooner than the computed
         // time for the PTO, then the sender schedules a TLP to be sent at that RTO time".
         let t3 = self.timers.get(Timer::T3RTX);
-        let mut at = t3.map_or(now + timeout, |t3| t3.min(now + timeout));
-        if let Some(last) = &self.loss_probe.last {
-            // If the last probe was not needed, the duplicate report for it follows the
-            // acknowledgement by about the time between the two transmissions.
-            let verdict = last
-                .acked
-                .map(|acked| acked + last.lead + self.reordering_window());
-            at = at.max(verdict.unwrap_or(at));
-        }
-        if t3.is_none_or(|t3| at <= t3) {
-            self.timers.set(Timer::Probe, Some(at));
-        }
+        let next = next.map(|at| t3.map_or(at, |t3| at.min(t3)));
+        let at = next.max(verdict).filter(|at| t3.is_none_or(|t3| *at <= t3));
+        self.timers.set(Timer::Probe, at);
     }
 
     /// The highest outstanding TSN, unless another probe is in flight.
@@ -271,13 +264,14 @@ impl Association {
         if !core::mem::take(&mut self.loss_probe.due) {
             return raw_packets;
         }
-        let Some(tsn) = self.loss_probe_candidate(now) else {
-            return raw_packets;
-        };
-        if self.loss_probe.last.is_some() {
+        let last = self.loss_probe.last.as_ref();
+        if last.is_some_and(|last| last.acked.is_some()) {
             // No duplicate report came for the last one.
             self.on_loss_repaired_by_probe(now);
         }
+        let Some(tsn) = self.loss_probe_candidate(now) else {
+            return raw_packets;
+        };
         self.stats.inc_loss_probes();
 
         let c = self.outbound_queue.get_mut(tsn).unwrap();
@@ -325,6 +319,7 @@ impl Association {
                 self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
             }
             self.loss_probe.last = None;
+            self.delivery_reports.on_probe_judged(false);
         } else if sna32gt(sack.cumulative_tsn_ack, last.tsn) {
             self.on_loss_repaired_by_probe(now);
         } else if last.acked.is_none() {
@@ -337,6 +332,7 @@ impl Association {
 
     fn on_loss_repaired_by_probe(&mut self, now: Instant) {
         self.loss_probe.last = None;
+        self.delivery_reports.on_probe_judged(true);
         if !self.in_fast_recovery {
             self.reduce_cwnd(now);
         }
@@ -347,5 +343,6 @@ impl Association {
         self.timers.stop(Timer::Probe);
         self.loss_probe.due = false;
         self.loss_probe.last = None;
+        self.delivery_reports.on_probe_judged(true);
     }
 }

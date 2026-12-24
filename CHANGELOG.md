@@ -19,6 +19,7 @@
   * Probe small messages in a row by measuring the RTT with early probes
   * Restore ssthresh after a T3-rtx timeout that turns out to be spurious
   * Keep the T3-rtx backoff until a new RTT measurement
+  * Add `TransportConfig::with_data_delivery_reports` and `Association::poll_data_delivery`
 
 # 0.11.0
 
