@@ -8,6 +8,7 @@
   * Keep SACKs within the MTU by reporting the lowest gaps that fit #92
   * Keep probing a closed window when the first DATA in flight was received
   * Do not raise cwnd with the SACK that ends Fast Recovery
+  * Report duplicate DATA and acknowledge it immediately
 
 # 0.11.0
 
