@@ -29,10 +29,12 @@ pub(crate) struct OutboundQueue {
     retransmit_marked: bool,
 }
 
-/// Whether the chunk has three miss indications and was not sent again yet. RFC 9260
-/// section 7.2.4 rule 5 gives each chunk one fast retransmission.
+/// Whether the chunk was found lost and not sent again yet. Three miss indications count
+/// only once per chunk (RFC 9260 section 7.2.4 rule 5). RACK can find a retransmission
+/// lost too.
 fn awaits_fast_retransmit(c: &ChunkPayloadData) -> bool {
-    c.miss_indicator >= 3 && c.nsent == 1 && !c.acked && !c.abandoned
+    let missed = c.miss_indicator >= 3 && c.nsent == 1;
+    (missed || c.lost) && !c.acked && !c.abandoned
 }
 
 impl OutboundQueue {

@@ -14,6 +14,7 @@
   * Send one packet after a T3-rtx timeout, then slow start
   * Fast retransmit every marked DATA chunk as cwnd allows
   * Ask for an immediate SACK at the end of each burst of DATA
+  * Detect lost DATA by time, also in small flights and among retransmissions (RACK)
 
 # 0.11.0
 

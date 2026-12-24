@@ -3748,7 +3748,7 @@ fn test_fast_recovery_wraps_tsn() -> Result<()> {
                     .miss_indicator = 2;
             }
 
-            a.process_fast_retransmission(cumulative_tsn, htna, true)?;
+            a.process_fast_retransmission(cumulative_tsn, htna, true, now)?;
 
             assert!(a.in_fast_recovery);
             assert!(a.will_retransmit_fast);
@@ -9249,7 +9249,7 @@ fn test_data_that_closes_a_gap_is_acknowledged_immediately() -> Result<()> {
 }
 
 /// TSNs of the DATA chunks sent by one poll, one list per packet.
-fn sent_tsns(a: &mut Association, now: Instant) -> Vec<Vec<u32>> {
+pub(super) fn sent_tsns(a: &mut Association, now: Instant) -> Vec<Vec<u32>> {
     let packets = a.gather_outbound(now).0;
     let packets = packets.iter().map(|raw| Packet::unmarshal(raw).unwrap());
     let tsns = |p: Packet| -> Vec<u32> {
@@ -9262,7 +9262,7 @@ fn sent_tsns(a: &mut Association, now: Instant) -> Vec<Vec<u32>> {
 
 /// An association with `count` DATA chunks of 1200 bytes in flight, from TSN 1 on, that
 /// just fill cwnd.
-fn association_with_full_window(count: u32, now: Instant) -> Association {
+pub(super) fn association_with_full_window(count: u32, now: Instant) -> Association {
     let mut a = association_with_inflight_data(0, now);
     a.outbound_queue = OutboundQueue::default();
     a.my_next_tsn = 1;
@@ -9391,7 +9391,7 @@ fn test_sack_for_data_never_sent_ends_the_association() -> Result<()> {
 }
 
 /// A SACK with one Gap Ack Block.
-fn gap_sack(cumulative_tsn_ack: u32, start: u16, end: u16) -> ChunkSelectiveAck {
+pub(super) fn gap_sack(cumulative_tsn_ack: u32, start: u16, end: u16) -> ChunkSelectiveAck {
     sack(cumulative_tsn_ack, &[(start, end)])
 }
 
