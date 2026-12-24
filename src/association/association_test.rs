@@ -9220,3 +9220,17 @@ fn test_unsent_duplicate_reports_are_bounded() -> Result<()> {
     assert_eq!(a.payload_queue.pop_duplicates(), vec![1; capacity]);
     Ok(())
 }
+
+#[test]
+fn test_data_that_closes_a_gap_is_acknowledged_immediately() -> Result<()> {
+    let mut a = quiet_receiver();
+    receive_capacity_datagram(&mut a, one_byte_fragment(2, 1, 0))?;
+    assert_eq!(sack_due(&mut a), Some((0, vec![])));
+    receive_capacity_datagram(&mut a, one_byte_fragment(1, 1, 0))?;
+    assert_eq!(sack_due(&mut a), Some((2, vec![])));
+
+    // DATA in order is back to delayed acknowledgement.
+    receive_capacity_datagram(&mut a, one_byte_fragment(3, 1, 0))?;
+    assert_eq!(sack_due(&mut a), None);
+    Ok(())
+}

@@ -9,6 +9,7 @@
   * Keep probing a closed window when the first DATA in flight was received
   * Do not raise cwnd with the SACK that ends Fast Recovery
   * Report duplicate DATA and acknowledge it immediately
+  * Acknowledge DATA that closes a TSN gap immediately
 
 # 0.11.0
 
