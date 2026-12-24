@@ -6936,7 +6936,10 @@ fn no_user_data_association(state: AssociationState) -> Association {
 
 /// Feeds the chunks to the association as one datagram from the peer, through
 /// the parser, the way `Endpoint::handle` hands it over.
-fn no_user_data_datagram(a: &mut Association, chunks: Vec<ChunkPayloadData>) -> Result<()> {
+fn no_user_data_datagram(
+    a: &mut Association,
+    chunks: Vec<impl Chunk + Send + Sync + 'static>,
+) -> Result<()> {
     let packet = Packet {
         common_header: CommonHeader {
             source_port: a.destination_port,
@@ -9242,5 +9245,147 @@ fn test_data_that_closes_a_gap_is_acknowledged_immediately() -> Result<()> {
     // DATA in order is back to delayed acknowledgement.
     receive_capacity_datagram(&mut a, one_byte_fragment(3, 1, 0))?;
     assert_eq!(sack_due(&mut a), None);
+    Ok(())
+}
+
+/// TSNs of the DATA chunks sent by one poll, one list per packet.
+fn sent_tsns(a: &mut Association, now: Instant) -> Vec<Vec<u32>> {
+    let packets = a.gather_outbound(now).0;
+    let packets = packets.iter().map(|raw| Packet::unmarshal(raw).unwrap());
+    let tsns = |p: Packet| -> Vec<u32> {
+        let chunks = p.chunks.iter().map(|c| c.as_any());
+        let data = chunks.filter_map(|c| c.downcast_ref::<ChunkPayloadData>());
+        data.map(|data| data.tsn).collect()
+    };
+    packets.map(tsns).filter(|tsns| !tsns.is_empty()).collect()
+}
+
+/// An association with `count` DATA chunks of 1200 bytes in flight, from TSN 1 on, that
+/// just fill cwnd.
+fn association_with_full_window(count: u32, now: Instant) -> Association {
+    let mut a = association_with_inflight_data(0, now);
+    a.outbound_queue = OutboundQueue::default();
+    a.my_next_tsn = 1;
+    a.max_payload_size = 1200;
+    a.max_send_message_size = count * 1200;
+    a.mtu = 1228;
+    a.cwnd = count * 1200;
+    a.rwnd = 1_000_000;
+    a.create_stream(1, false, PayloadProtocolIdentifier::Binary);
+    let message = vec![0; count as usize * 1200];
+    a.stream(1).unwrap().write(&message).unwrap();
+    assert_eq!(sent_tsns(&mut a, now).len(), count as usize);
+    a
+}
+
+/// RFC 9260 section 7.2.1.
+#[test]
+fn test_slow_start_after_t3_until_everything_is_sent_again() -> Result<()> {
+    let start = Instant::now();
+    let mut a = association_with_full_window(12, start);
+    a.in_fast_recovery = true;
+    let mut now = a.timers.get(Timer::T3RTX).expect("T3-rtx");
+    a.handle_timeout(now);
+
+    // Everything was lost. Each round trip allows twice as much, however often we poll.
+    let mut acked = 0;
+    for packets in [1, 2, 4, 5] {
+        let sent = sent_tsns(&mut a, now);
+        let expected: Vec<_> = (acked + 1..=acked + packets).map(|tsn| vec![tsn]).collect();
+        assert_eq!(sent, expected);
+        assert!(sent_tsns(&mut a, now).is_empty());
+
+        acked += packets;
+        now += Duration::from_millis(100);
+        let sack = ChunkSelectiveAck {
+            cumulative_tsn_ack: acked,
+            advertised_receiver_window_credit: 1_000_000,
+            ..Default::default()
+        };
+        a.handle_sack(&sack, now)?;
+    }
+    assert_eq!(a.outbound_queue.inflight_len(), 0);
+    Ok(())
+}
+
+/// A SACK with the given Gap Ack Blocks, as offsets from `cumulative_tsn_ack`.
+fn sack(cumulative_tsn_ack: u32, gaps: &[(u16, u16)]) -> ChunkSelectiveAck {
+    let block = |&(start, end)| crate::chunk::chunk_selective_ack::GapAckBlock { start, end };
+    ChunkSelectiveAck {
+        cumulative_tsn_ack,
+        advertised_receiver_window_credit: 1_000_000,
+        gap_ack_blocks: gaps.iter().map(block).collect(),
+        duplicate_tsn: vec![],
+    }
+}
+
+/// RFC 9260 section 6.3.1 rule C5. Everything but TSN 1 was sent once, but long before a SACK
+/// got through. That wait is not a round trip. DATA sent after the last retransmission
+/// measures again, even when the same SACK acknowledges the retransmission.
+#[test]
+fn test_t3_retransmission_does_not_measure_rtt_from_earlier_data() -> Result<()> {
+    let start = Instant::now();
+    let late = [
+        vec![sack(3, &[])],
+        vec![sack(1, &[]), sack(3, &[])],
+        vec![sack(0, &[(2, 3)])],
+    ];
+    for sacks in late {
+        let mut a = association_with_full_window(3, start);
+        a.rto_mgr.set_new_rtt(100);
+        let mut now = start;
+        for _ in 0..4 {
+            now = a.timers.get(Timer::T3RTX).expect("T3-rtx");
+            a.handle_timeout(now);
+            assert_eq!(sent_tsns(&mut a, now), [[1]]);
+        }
+        for sack in sacks {
+            a.handle_sack(&sack, now)?;
+        }
+        assert_eq!(a.rto_mgr.srtt, 100);
+
+        a.cwnd = 12_000;
+        a.stream(1)?.write(&[0; 1200])?;
+        assert_eq!(sent_tsns(&mut a, now), [[4]]);
+        a.handle_sack(&sack(4, &[]), now + Duration::from_millis(180))?;
+        assert_eq!(a.rto_mgr.srtt, 110);
+        assert_eq!(a.rtt_unclear_before, None);
+    }
+    Ok(())
+}
+
+/// Rule C5 again. TSN 1 leaves once more after TSN 5, so the late SACK for TSN 5 may be the
+/// answer to either.
+#[test]
+fn test_fast_retransmission_does_not_measure_rtt_from_earlier_data() -> Result<()> {
+    let start = Instant::now();
+    let mut a = association_with_full_window(4, start);
+    a.rto_mgr.set_new_rtt(100);
+    a.cwnd = 12_000;
+    let now = start + Duration::from_millis(100);
+    a.handle_sack(&sack(0, &[(2, 2)]), now)?;
+    a.stream(1)?.write(&[0; 1200])?;
+    assert_eq!(sent_tsns(&mut a, now), [[5]]);
+    a.handle_sack(&sack(0, &[(2, 3)]), now)?;
+    a.handle_sack(&sack(0, &[(2, 4)]), now)?;
+    assert_eq!(sent_tsns(&mut a, now), [[1]]);
+
+    a.handle_sack(&sack(0, &[(2, 5)]), now + Duration::from_millis(900))?;
+    assert_eq!(a.rto_mgr.srtt, 100);
+    Ok(())
+}
+
+/// RFC 9260 section 12.4 requires that. The SACK must not cost a step for each TSN it claims.
+#[test]
+fn test_sack_for_data_never_sent_ends_the_association() -> Result<()> {
+    for sack in [sack(i32::MAX as u32, &[]), sack(1, &[(1, u16::MAX)])] {
+        let start = Instant::now();
+        let mut a = association_with_full_window(3, start);
+        a.source_port = 5000;
+        a.destination_port = 5000;
+        no_user_data_datagram(&mut a, vec![sack])?;
+        assert!(a.is_closed());
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
     Ok(())
 }

@@ -11,6 +11,7 @@
   * Report duplicate DATA and acknowledge it immediately
   * Acknowledge DATA that closes a TSN gap immediately
   * Keep the RTO above the RTT on paths with a steady RTT
+  * Send one packet after a T3-rtx timeout, then slow start
 
 # 0.11.0
 

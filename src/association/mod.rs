@@ -232,6 +232,8 @@ pub struct Association {
     peer_last_tsn: u32,
     // for RTT measurement
     min_tsn2measure_rtt: u32,
+    /// DATA before this TSN was in flight during the last retransmission.
+    rtt_unclear_before: Option<u32>,
     will_send_forward_tsn: bool,
     will_retransmit_fast: bool,
     will_retransmit_reconfig: bool,
@@ -364,6 +366,7 @@ impl Default for Association {
             peer_last_tsn: 0,
             // for RTT measurement
             min_tsn2measure_rtt: 0,
+            rtt_unclear_before: None,
             will_send_forward_tsn: false,
             will_retransmit_fast: false,
             will_retransmit_reconfig: false,
@@ -2721,6 +2724,9 @@ impl Association {
 
             self.cumulative_tsn_ack_point = d.cumulative_tsn_ack;
             cum_tsn_ack_point_advanced = true;
+            let first_outstanding = d.cumulative_tsn_ack.wrapping_add(1);
+            self.rtt_unclear_before
+                .take_if(|before| sna32gte(first_outstanding, *before));
             self.on_cumulative_tsn_ack_point_advanced(total_bytes_acked, now);
 
             // Not earlier: this SACK arrived during Fast Recovery, so it may not raise cwnd.
@@ -3188,6 +3194,13 @@ impl Association {
         })]));
     }
 
+    /// RFC 9260 section 6.3.1 rule C5: a TSN may measure the RTT if neither its own chunk nor
+    /// one with a lower TSN "was retransmitted since the DATA chunk with TSN r was sent first".
+    fn may_measure_rtt(&self, c: &ChunkPayloadData) -> bool {
+        let unclear = |before| sna32lt(c.tsn, before);
+        c.nsent == 1 && !self.rtt_unclear_before.is_some_and(unclear)
+    }
+
     fn process_selective_ack(
         &mut self,
         d: &ChunkSelectiveAck,
@@ -3229,7 +3242,7 @@ impl Association {
                     //        packets that were retransmitted (and thus for which it is
                     //        ambiguous whether the reply was for the first instance of the
                     //        chunk or for a later instance)
-                    if c.nsent == 1 && sna32gte(c.tsn, self.min_tsn2measure_rtt) {
+                    if self.may_measure_rtt(&c) && sna32gte(c.tsn, self.min_tsn2measure_rtt) {
                         self.min_tsn2measure_rtt = self.my_next_tsn;
                         if let Some(since) = &c.since {
                             let rtt = now.duration_since(*since);
@@ -3287,7 +3300,7 @@ impl Association {
 
                         trace!("[{}] tsn={} has been sacked", self.side, c.tsn);
 
-                        if c.nsent == 1 {
+                        if self.may_measure_rtt(c) {
                             self.min_tsn2measure_rtt = self.my_next_tsn;
                             if let Some(since) = &c.since {
                                 let rtt = now.duration_since(*since);
@@ -3359,7 +3372,9 @@ impl Association {
             //      most, the lesser of 1) the total size of the previously
             //      outstanding DATA chunk(s) acknowledged, and 2) the destination's
             //      path MTU.
-            if !self.in_fast_recovery && self.outbound_queue.pending_len() != 0 {
+            let more_to_send = self.outbound_queue.pending_len() != 0
+                || self.outbound_queue.has_marked_retransmits();
+            if !self.in_fast_recovery && more_to_send {
                 self.cwnd += core::cmp::min(total_bytes_acked as u32, self.cwnd); // TCP way
                 // self.cwnd += min32(uint32(total_bytes_acked), self.mtu) // SCTP way (slow)
                 trace!(
@@ -3965,6 +3980,7 @@ impl Association {
                     fast_retrans_size += data_chunk_size;
                     self.stats.inc_fast_retrans();
                     c.nsent += 1;
+                    self.rtt_unclear_before = Some(self.my_next_tsn);
                 } else {
                     break; // end of pending data
                 }
@@ -4131,7 +4147,11 @@ impl Association {
         if !self.outbound_queue.has_marked_retransmits() {
             return vec![];
         }
-        let awnd = core::cmp::min(self.cwnd, self.rwnd);
+        // RFC 9260 section 7.2.1: after a timeout "only one packet is allowed to be in flight
+        // until successful acknowledgement". So count what earlier passes sent again, too.
+        let outstanding = self.outbound_queue.unmarked_bytes();
+        let cwnd_left = (self.cwnd as usize).saturating_sub(outstanding);
+        let window = core::cmp::min(cwnd_left, self.rwnd as usize);
         let mut chunks: Vec<ChunkPayloadData> = vec![];
         let mut bytes_to_send = 0;
         let mut done = false;
@@ -4160,7 +4180,7 @@ impl Association {
                 {
                     // Send it as a zero window probe
                     done = true;
-                } else if bytes_to_send + len > awnd as usize {
+                } else if bytes_to_send + len > window {
                     break;
                 }
 
@@ -4190,6 +4210,7 @@ impl Association {
             c.retransmit = false;
             c.nsent += 1;
             chunk.nsent = c.nsent;
+            self.rtt_unclear_before = Some(self.my_next_tsn);
         }
         self.bundle_data_chunks_into_packets(chunks)
     }
@@ -4566,6 +4587,8 @@ impl Association {
 
                 self.ssthresh = core::cmp::max(self.cwnd / 2, 4 * self.mtu);
                 self.cwnd = self.mtu;
+                // Slow start replaces Fast Recovery, during which cwnd could not grow.
+                self.in_fast_recovery = false;
                 trace!(
                     "[{}] updated cwnd={} ssthresh={} inflight={} (RTO)",
                     self.side,

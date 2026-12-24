@@ -236,6 +236,14 @@ impl OutboundQueue {
         self.inflight.mark_all_to_retransmit();
     }
 
+    /// Bytes in flight, without the chunks that wait for their retransmission.
+    pub(crate) fn unmarked_bytes(&self) -> usize {
+        let chunks = self.inflight.sorted.iter();
+        let chunks = chunks.filter_map(|tsn| self.inflight.get(*tsn));
+        let unmarked = chunks.filter(|c| !c.acked && !c.retransmit);
+        unmarked.map(|c| c.user_data.len()).sum()
+    }
+
     pub(crate) fn has_marked_retransmits(&self) -> bool {
         self.retransmit_marked
     }
