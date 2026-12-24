@@ -10,6 +10,7 @@
   * Acknowledge DATA that closes a TSN gap immediately #104
   * Bound how long a retransmission timer backs off with `with_max_timer_backoff_ms` #105
   * Acknowledge a FORWARD-TSN that closes a TSN gap immediately #106
+  * Send one packet after a T3-rtx timeout, then slow start
 
 # 0.11.0
 
