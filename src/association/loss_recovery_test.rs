@@ -347,11 +347,88 @@ fn test_loss_probe_respects_partial_reliability() -> Result<()> {
 }
 
 #[test]
-fn test_no_loss_probe_when_t3_expires_first() -> Result<()> {
+fn test_loss_probe_takes_the_place_of_an_earlier_t3() -> Result<()> {
     let (mut a, now) = flight_with_measured_rtt(1)?;
-    a.timers.set(Timer::T3RTX, Some(now + 2 * RTT));
+    let t3 = now + 3 * RTT / 2;
+    a.timers.set(Timer::T3RTX, Some(t3));
     write_and_send(&mut a, now);
+    assert_eq!(probe(&mut a), (t3, vec![vec![3]]));
+    assert_eq!(a.stats.get_num_t3timeouts(), 0);
+
+    // Without an answer to the probe, T3-rtx is next.
+    let t3 = t3 + Duration::from_millis(a.rto_mgr.get_rto());
     assert_eq!(a.timers.get(Timer::Probe), None);
+    assert_eq!(a.poll_timeout(), Some(t3));
+    a.handle_timeout(t3);
+    assert_eq!(a.stats.get_num_t3timeouts(), 1);
+    Ok(())
+}
+
+/// Everything in flight has expired when the probe is due at the time of T3-rtx. There is
+/// nothing to probe, so T3-rtx itself has to expire. Otherwise a dead path goes unnoticed.
+#[test]
+fn test_t3_expires_when_there_is_nothing_to_probe() -> Result<()> {
+    let (mut a, start) = flight_with_measured_rtt(1)?;
+    a.handle_sack(&cumulative_sack(2), start)?;
+    for _ in 0..30 {
+        a.rto_mgr.set_new_rtt(700); // RTO 1000 ms, probe timeout 1400 ms
+    }
+    a.use_forward_tsn = true;
+    a.stream(1)?
+        .set_reliability_params(false, ReliabilityType::Timed, 20)?;
+
+    // A message every 100 ms for a minute, and no answer.
+    let mut now = start;
+    for _ in 0..600 {
+        a.stream(1)?.write(b"x")?;
+        while a.poll_transmit(now).is_some() {}
+        now += Duration::from_millis(100);
+        while let Some(at) = a.poll_timeout().filter(|at| *at <= now) {
+            a.handle_timeout(at);
+            while a.poll_transmit(at).is_some() {}
+        }
+    }
+    assert!(
+        a.stats.get_num_t3timeouts() > 0,
+        "RTO {}",
+        a.rto_mgr.get_rto()
+    );
+    Ok(())
+}
+
+/// T3-rtx also sends a lost FORWARD-TSN again (RFC 3758 section 3.5 rule A5), so the probe
+/// that takes its place has to do the same.
+#[test]
+fn test_loss_probe_sends_forward_tsn_again() -> Result<()> {
+    let (mut a, start) = flight_with_measured_rtt(1)?;
+    a.handle_sack(&cumulative_sack(2), start)?;
+    a.use_forward_tsn = true;
+    let t3 = start + 3 * RTT / 2;
+    a.timers.set(Timer::T3RTX, Some(t3));
+
+    // TSN 3 expires and is abandoned. TSN 4 is reliable.
+    a.stream(1)?
+        .set_reliability_params(false, ReliabilityType::Timed, 20)?;
+    assert_eq!(write_and_send(&mut a, start), [[3]]);
+    a.stream(1)?
+        .set_reliability_params(false, ReliabilityType::Reliable, 0)?;
+    a.stream(1)?.write(b"next")?;
+    let forward_tsns = |a: &mut Association, now| -> Vec<u32> {
+        let packets = a.gather_outbound(now).0;
+        let packets = packets.iter().map(|raw| Packet::unmarshal(raw).unwrap());
+        let chunks = packets.flat_map(|packet| packet.chunks);
+        let forward_tsn = |c: Box<dyn Chunk + Send + Sync>| {
+            let c = c.as_any().downcast_ref::<ChunkForwardTsn>()?;
+            Some(c.new_cumulative_tsn)
+        };
+        chunks.filter_map(forward_tsn).collect()
+    };
+    assert_eq!(forward_tsns(&mut a, start + RTT / 2), [3]);
+
+    a.handle_timeout(t3);
+    assert_eq!(forward_tsns(&mut a, t3), [3]);
+    assert_eq!(a.stats.get_num_loss_probes(), 1);
+    assert_eq!(a.stats.get_num_t3timeouts(), 0);
     Ok(())
 }
 

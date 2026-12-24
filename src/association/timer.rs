@@ -23,11 +23,12 @@ impl Timer {
         Timer::T1Init,
         Timer::T1Cookie,
         Timer::T2Shutdown,
+        // Before T3-rtx, which it can postpone.
+        Timer::Probe,
         Timer::T3RTX,
         Timer::Reconfig,
         Timer::Ack,
         Timer::Rack,
-        Timer::Probe,
     ];
 }
 
