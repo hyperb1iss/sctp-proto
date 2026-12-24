@@ -210,18 +210,16 @@ impl Association {
             return;
         }
         let timeout = Duration::from_millis(2 * self.rto_mgr.srtt).max(MIN_PROBE_TIMEOUT);
-        if self
-            .timers
-            .get(Timer::T3RTX)
-            .is_none_or(|t3| now + timeout < t3)
-        {
-            self.timers.set(Timer::Probe, Some(now + timeout));
-        }
+        // Section 7.2: "if the time at which an RTO would fire [...] is sooner than the computed
+        // time for the PTO, then the sender schedules a TLP to be sent at that RTO time".
+        let at = now + timeout;
+        let at = self.timers.get(Timer::T3RTX).map_or(at, |t3| at.min(t3));
+        self.timers.set(Timer::Probe, Some(at));
     }
 
     /// The highest outstanding TSN, if the two conditions of RFC 8985 section 7.3 allow a
     /// probe: none is in flight, and an RTT was measured since the last one.
-    fn loss_probe_candidate(&self, now: Instant) -> Option<u32> {
+    pub(super) fn loss_probe_candidate(&self, now: Instant) -> Option<u32> {
         if self.loss_probe.tsn.is_some() || !self.loss_probe.rtt_measured {
             return None;
         }
@@ -263,6 +261,8 @@ impl Association {
             }
         }
         self.timers.start(Timer::T3RTX, now, self.rto_mgr.get_rto());
+        // T3-rtx would also have sent a lost FORWARD-TSN again (RFC 3758 section 3.5 rule A5).
+        self.will_send_forward_tsn |= self.use_forward_tsn;
         raw_packets
     }
 

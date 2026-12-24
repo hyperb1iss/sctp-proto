@@ -821,6 +821,7 @@ impl Association {
             if !expired {
                 continue;
             }
+            let due_at = self.timers.get(timer);
             self.timers.set(timer, None);
 
             if timer == Timer::Ack {
@@ -829,6 +830,12 @@ impl Association {
                 self.detect_losses(now);
             } else if timer == Timer::Probe {
                 self.loss_probe.due = true;
+                // The probe takes the place of this T3-rtx expiry, if there is one to send.
+                if self.timers.get(Timer::T3RTX) == due_at
+                    && self.loss_probe_candidate(now).is_some()
+                {
+                    self.timers.start(Timer::T3RTX, now, self.rto_mgr.get_rto());
+                }
             } else if failure {
                 self.on_retransmission_failure(timer);
             } else {
