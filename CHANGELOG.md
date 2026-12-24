@@ -12,6 +12,7 @@
   * Acknowledge DATA that closes a TSN gap immediately
   * Keep the RTO above the RTT on paths with a steady RTT
   * Send one packet after a T3-rtx timeout, then slow start
+  * Fast retransmit every marked DATA chunk as cwnd allows
 
 # 0.11.0
 

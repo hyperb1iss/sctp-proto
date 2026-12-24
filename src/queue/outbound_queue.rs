@@ -29,6 +29,12 @@ pub(crate) struct OutboundQueue {
     retransmit_marked: bool,
 }
 
+/// Whether the chunk has three miss indications and was not sent again yet. RFC 9260
+/// section 7.2.4 rule 5 gives each chunk one fast retransmission.
+fn awaits_fast_retransmit(c: &ChunkPayloadData) -> bool {
+    c.miss_indicator >= 3 && c.nsent == 1 && !c.acked && !c.abandoned
+}
+
 impl OutboundQueue {
     pub(crate) fn next_message_id(&self) -> u64 {
         self.next_message_id
@@ -240,7 +246,7 @@ impl OutboundQueue {
     pub(crate) fn unmarked_bytes(&self) -> usize {
         let chunks = self.inflight.sorted.iter();
         let chunks = chunks.filter_map(|tsn| self.inflight.get(*tsn));
-        let unmarked = chunks.filter(|c| !c.acked && !c.retransmit);
+        let unmarked = chunks.filter(|c| !c.acked && !c.retransmit && !awaits_fast_retransmit(c));
         unmarked.map(|c| c.user_data.len()).sum()
     }
 
@@ -251,6 +257,16 @@ impl OutboundQueue {
     /// The T3-rtx pass visited every chunk in flight: none stays marked.
     pub(crate) fn retransmits_visited(&mut self) {
         self.retransmit_marked = false;
+    }
+
+    /// The chunks marked for fast retransmission, in TSN order.
+    pub(crate) fn marked_for_fast_retransmit(&self) -> Vec<u32> {
+        let tsns = self.inflight.sorted.iter().copied();
+        tsns.filter(|tsn| {
+            let chunk = self.inflight.get(*tsn);
+            chunk.is_some_and(awaits_fast_retransmit)
+        })
+        .collect()
     }
 
     pub(crate) fn pending_contains_stream(&self, stream: u16) -> bool {

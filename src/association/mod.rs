@@ -236,6 +236,10 @@ pub struct Association {
     rtt_unclear_before: Option<u32>,
     will_send_forward_tsn: bool,
     will_retransmit_fast: bool,
+    // The next fast retransmission enters Fast Recovery: its first packet ignores cwnd.
+    fast_retransmit_ignores_cwnd: bool,
+    // cwnd held back marked chunks. The next SACK tries them again.
+    fast_retransmit_blocked: bool,
     will_retransmit_reconfig: bool,
 
     will_send_shutdown_ack: bool,
@@ -369,6 +373,8 @@ impl Default for Association {
             rtt_unclear_before: None,
             will_send_forward_tsn: false,
             will_retransmit_fast: false,
+            fast_retransmit_ignores_cwnd: false,
+            fast_retransmit_blocked: false,
             will_retransmit_reconfig: false,
 
             will_send_shutdown_ack: false,
@@ -3458,6 +3464,7 @@ impl Association {
                             self.cwnd = self.ssthresh;
                             self.partial_bytes_acked = 0;
                             self.will_retransmit_fast = true;
+                            self.fast_retransmit_ignores_cwnd = true;
 
                             trace!(
                                 "[{}] updated cwnd={} ssthresh={} inflight={} (FR)",
@@ -3476,7 +3483,7 @@ impl Association {
             }
         }
 
-        if self.in_fast_recovery && cum_tsn_ack_point_advanced {
+        if (self.in_fast_recovery && cum_tsn_ack_point_advanced) || self.fast_retransmit_blocked {
             self.will_retransmit_fast = true;
         }
 
@@ -3938,76 +3945,64 @@ impl Association {
         now: Instant,
     ) -> Vec<Bytes> {
         self.expire_inflight_messages(now);
-        if self.will_retransmit_fast {
-            self.will_retransmit_fast = false;
+        if !self.will_retransmit_fast {
+            return raw_packets;
+        }
+        self.will_retransmit_fast = false;
+        self.fast_retransmit_blocked = false;
 
-            let mut to_fast_retrans: Vec<Box<dyn Chunk + Send + Sync>> = vec![];
-            let mut fast_retrans_size = COMMON_HEADER_SIZE;
+        // RFC 9260 section 7.2.4 rule 3: when entering Fast Recovery, the first packet of
+        // marked chunks ignores cwnd. Rule 5: the others "will be retransmitted later on as
+        // soon as cwnd allows". Section 1.3: a chunk marked for retransmission and not yet
+        // retransmitted is not outstanding.
+        let ignore_cwnd = core::mem::take(&mut self.fast_retransmit_ignores_cwnd);
+        let marked = self.outbound_queue.marked_for_fast_retransmit();
+        let mut outstanding = self.outbound_queue.unmarked_bytes();
 
-            let mut i = 0;
-            loop {
-                let tsn = self
-                    .cumulative_tsn_ack_point
-                    .wrapping_add(i)
-                    .wrapping_add(1);
-                if let Some(c) = self.outbound_queue.get(tsn) {
-                    if c.acked || c.abandoned || c.nsent > 1 || c.miss_indicator < 3 {
-                        i += 1;
-                        continue;
-                    }
-
-                    // RFC 4960 Sec 7.2.4 Fast Retransmit on Gap Reports
-                    //  3)  Determine how many of the earliest (i.e., lowest TSN) DATA chunks
-                    //      marked for retransmission will fit into a single packet, subject
-                    //      to constraint of the path MTU of the destination transport
-                    //      address to which the packet is being sent.  Call this value K.
-                    //      Retransmit those K DATA chunks in a single packet.  When a Fast
-                    //      Retransmit is being performed, the sender SHOULD ignore the value
-                    //      of cwnd and SHOULD NOT delay retransmission for this single
-                    //		packet.
-
-                    if self.abandon_if_needed(tsn, now) {
-                        i += 1;
-                        continue;
-                    }
-
-                    let c = self.outbound_queue.get_mut(tsn).unwrap();
-                    let data_chunk_size = DATA_CHUNK_HEADER_SIZE + c.user_data.len() as u32;
-                    if self.mtu < fast_retrans_size + data_chunk_size {
-                        break;
-                    }
-
-                    fast_retrans_size += data_chunk_size;
-                    self.stats.inc_fast_retrans();
-                    c.nsent += 1;
-                    self.rtt_unclear_before = Some(self.my_next_tsn);
-                } else {
-                    break; // end of pending data
-                }
-
-                if let Some(c) = self.outbound_queue.get_mut(tsn) {
-                    to_fast_retrans.push(Box::new(c.clone()));
-                    trace!(
-                        "[{}] fast-retransmit: tsn={} sent={} htna={}",
-                        self.side, c.tsn, c.nsent, self.fast_recover_exit_point
-                    );
-                }
-                i += 1;
+        let mut chunks: Vec<ChunkPayloadData> = vec![];
+        let mut packet_size = COMMON_HEADER_SIZE;
+        for tsn in marked {
+            if self.abandon_if_needed(tsn, now) {
+                continue;
             }
 
-            to_fast_retrans.retain(|chunk| {
-                let data = chunk.as_any().downcast_ref::<ChunkPayloadData>().unwrap();
-                !self.outbound_queue.is_abandoned(data.tsn)
-            });
-            if !to_fast_retrans.is_empty() {
-                if let Ok(raw) = self.create_packet(to_fast_retrans).marshal() {
-                    raw_packets.push(raw);
-                } else {
-                    warn!(
-                        "[{}] failed to serialize a DATA packet to be fast-retransmitted",
-                        self.side
-                    );
-                }
+            let c = self.outbound_queue.get_mut(tsn).unwrap();
+            let len = c.user_data.len();
+            packet_size += DATA_CHUNK_HEADER_SIZE + (len + get_padding_size(len)) as u32;
+            let in_first_packet = chunks.is_empty() || packet_size <= self.mtu;
+            if !(ignore_cwnd && in_first_packet) && outstanding + len > self.cwnd as usize {
+                self.fast_retransmit_blocked = true;
+                break;
+            }
+
+            outstanding += len;
+            self.stats.inc_fast_retrans();
+            c.nsent += 1;
+            self.rtt_unclear_before = Some(self.my_next_tsn);
+            c.retransmit = false;
+            trace!(
+                "[{}] fast-retransmit: tsn={} sent={} htna={}",
+                self.side, c.tsn, c.nsent, self.fast_recover_exit_point
+            );
+            chunks.push(c.clone());
+        }
+
+        // A later fragment can abandon a message whose earlier fragment was selected.
+        chunks.retain(|c| !self.outbound_queue.is_abandoned(c.tsn));
+        // Rule 4: T3-rtx starts again if this is "the first outstanding DATA chunk". Otherwise it
+        // could expire before the answer to the retransmission can arrive.
+        let first = chunks.first().map(|c| c.tsn);
+        if first.is_some() && first == self.outbound_queue.earliest_outstanding_tsn() {
+            self.timers.start(Timer::T3RTX, now, self.rto_mgr.get_rto());
+        }
+        for p in &self.bundle_data_chunks_into_packets(chunks) {
+            if let Ok(raw) = p.marshal() {
+                raw_packets.push(raw);
+            } else {
+                warn!(
+                    "[{}] failed to serialize a DATA packet to be fast-retransmitted",
+                    self.side
+                );
             }
         }
 

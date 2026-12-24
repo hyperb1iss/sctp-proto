@@ -9389,3 +9389,65 @@ fn test_sack_for_data_never_sent_ends_the_association() -> Result<()> {
     }
     Ok(())
 }
+
+/// A SACK with one Gap Ack Block.
+fn gap_sack(cumulative_tsn_ack: u32, start: u16, end: u16) -> ChunkSelectiveAck {
+    sack(cumulative_tsn_ack, &[(start, end)])
+}
+
+/// RFC 9260 section 7.2.4 rules 3 and 5.
+#[test]
+fn test_fast_retransmit_sends_every_marked_chunk_as_cwnd_allows() -> Result<()> {
+    let now = Instant::now();
+    let mut a = association_with_full_window(12, now);
+    // TSN 1 to 3 are lost. The third SACK marks them and halves cwnd to six chunks. Six
+    // chunks are still outstanding, so only the packet that enters recovery leaves.
+    for end in [4, 5, 6] {
+        a.handle_sack(&gap_sack(0, 4, end), now)?;
+    }
+    assert_eq!(a.cwnd, 6 * 1200);
+    assert_eq!(sent_tsns(&mut a, now), [[1]]);
+    assert!(sent_tsns(&mut a, now).is_empty());
+
+    // Each SACK makes room for more, also when the cumulative TSN stays the same.
+    a.handle_sack(&gap_sack(0, 4, 8), now)?;
+    assert_eq!(sent_tsns(&mut a, now), [[2]]);
+    a.handle_sack(&gap_sack(0, 4, 9), now)?;
+    assert_eq!(sent_tsns(&mut a, now), [[3]]);
+
+    // One fast retransmission each.
+    a.handle_sack(&gap_sack(0, 4, 12), now)?;
+    assert!(sent_tsns(&mut a, now).is_empty());
+    assert_eq!(a.stats.get_num_fast_retrans(), 3);
+    Ok(())
+}
+
+/// RFC 9260 section 7.2.4 rule 4. The losses show shortly before T3-rtx expires. The answer to
+/// the retransmission needs another round trip, so it only counts if T3-rtx starts again.
+#[test]
+fn test_fast_retransmission_of_the_first_chunk_restarts_t3() -> Result<()> {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut a = association_with_full_window(12, start);
+    assert_eq!(a.timers.get(Timer::T3RTX), Some(at(3000)));
+
+    // TSN 1 and 2 are lost, and only the first one leaves at once.
+    for end in [3, 4, 5] {
+        a.handle_sack(&gap_sack(0, 3, end), at(2900))?;
+    }
+    assert_eq!(sent_tsns(&mut a, at(2900)), [[1]]);
+    let restarted = Some(at(2900 + a.rto_mgr.get_rto()));
+    assert_eq!(a.timers.get(Timer::T3RTX), restarted);
+
+    // TSN 2 is not the first outstanding chunk.
+    a.handle_sack(&gap_sack(0, 3, 8), at(2950))?;
+    assert_eq!(sent_tsns(&mut a, at(2950)), [[2]]);
+    assert_eq!(a.timers.get(Timer::T3RTX), restarted);
+
+    a.handle_timeout(at(3000));
+    assert!(sent_tsns(&mut a, at(3000)).is_empty());
+    a.handle_sack(&sack(12, &[]), at(3200))?;
+    assert_eq!(a.stats.get_num_t3timeouts(), 0);
+    assert_eq!(a.cwnd, 6 * 1200);
+    Ok(())
+}
