@@ -197,6 +197,7 @@ impl PayloadQueue {
         // Keep the payload until cumulative acknowledgement. A Gap ACK
         // can be withdrawn if the receiver has to make room.
         c.acked = true;
+        c.lost = false;
         c.retransmit = false;
         self.n_bytes -= c.user_data.len();
         if c.credit_released {

@@ -109,12 +109,16 @@ pub struct ChunkPayloadData {
     pub(crate) message_id: u64,
     pub(crate) abandoned: bool,
 
-    /// Partial-reliability parameters used only by sender
+    /// When this chunk was last sent
     pub(crate) since: Option<Instant>,
+    /// Partial-reliability parameters used only by sender
     pub(crate) reliability: Option<(crate::ReliabilityType, u32)>,
     pub(crate) deadline: Option<Instant>,
     /// number of transmission made for this chunk
     pub(crate) nsent: u32,
+
+    /// Whether RACK found that the last transmission of this chunk was lost
+    pub(crate) lost: bool,
 
     /// Retransmission flag set when T1-RTX timeout occurred and this
     /// chunk is still in the inflight queue
@@ -142,6 +146,7 @@ impl Default for ChunkPayloadData {
             reliability: None,
             deadline: None,
             nsent: 0,
+            lost: false,
             retransmit: false,
         }
     }
@@ -223,6 +228,7 @@ impl Chunk for ChunkPayloadData {
             reliability: None,
             deadline: None,
             nsent: 0,
+            lost: false,
             retransmit: false,
         })
     }

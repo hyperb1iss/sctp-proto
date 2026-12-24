@@ -61,6 +61,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 use thiserror::Error;
 
+mod loss_recovery;
 pub(crate) mod state;
 pub(crate) mod stats;
 pub(crate) mod stream;
@@ -71,6 +72,9 @@ mod association_test;
 
 #[cfg(test)]
 mod conformance_unit_test;
+
+#[cfg(test)]
+mod loss_recovery_test;
 
 #[cfg(test)]
 mod timed_reliability_test;
@@ -243,6 +247,9 @@ pub struct Association {
     fast_retransmit_ignores_cwnd: bool,
     // cwnd held back marked chunks. The next SACK tries them again.
     fast_retransmit_blocked: bool,
+    rack: loss_recovery::Rack,
+    // When Fast Recovery last reduced cwnd.
+    cwnd_reduced_at: Option<Instant>,
     will_retransmit_reconfig: bool,
 
     will_send_shutdown_ack: bool,
@@ -380,6 +387,8 @@ impl Default for Association {
             will_retransmit_fast: false,
             fast_retransmit_ignores_cwnd: false,
             fast_retransmit_blocked: false,
+            rack: Default::default(),
+            cwnd_reduced_at: None,
             will_retransmit_reconfig: false,
 
             will_send_shutdown_ack: false,
@@ -821,6 +830,8 @@ impl Association {
 
             if timer == Timer::Ack {
                 self.on_ack_timeout();
+            } else if timer == Timer::Rack {
+                self.detect_losses(now);
             } else if failure {
                 self.on_retransmission_failure(timer);
             } else {
@@ -2750,11 +2761,18 @@ impl Association {
             }
         }
 
-        self.process_fast_retransmission(d.cumulative_tsn_ack, htna, cum_tsn_ack_point_advanced)?;
+        self.rack.on_sack(d, self.my_next_tsn);
+        self.process_fast_retransmission(
+            d.cumulative_tsn_ack,
+            htna,
+            cum_tsn_ack_point_advanced,
+            now,
+        )?;
 
         // Restore outstanding bytes after measuring newly acknowledged data
         // and before computing the peer's remaining receive window.
         self.outbound_queue.restore_missing_gap_acks(d);
+        self.detect_losses(now);
 
         // New rwnd value
         // RFC 4960 sec 6.2.1.  Processing a Received SACK
@@ -3225,6 +3243,9 @@ impl Association {
         while sna32lte(i, d.cumulative_tsn_ack) {
             if let Some(c) = self.outbound_queue.pop(i) {
                 newly_acked_data |= !c.acked && c.nsent > 0;
+                if !c.acked && !c.abandoned {
+                    self.rack.on_delivery(&c, now);
+                }
                 if !c.credit_released && !c.abandoned {
                     let n_bytes_acked = c.user_data.len() as i64;
 
@@ -3269,6 +3290,7 @@ impl Association {
                 if self.in_fast_recovery && c.tsn == self.fast_recover_exit_point {
                     debug!("[{}] exit fast-recovery", self.side);
                     self.in_fast_recovery = false;
+                    self.rack.on_recovery_end();
                 }
             } else {
                 return Err(Error::ErrInflightQueueTsnPop);
@@ -3298,6 +3320,7 @@ impl Association {
 
                 if let Some(c) = self.outbound_queue.get(tsn) {
                     if !is_acked && !c.abandoned {
+                        self.rack.on_delivery(c, now);
                         // Sum the number of bytes acknowledged per stream
                         if !self
                             .streams
@@ -3433,6 +3456,7 @@ impl Association {
         cum_tsn_ack_point: u32,
         htna: u32,
         cum_tsn_ack_point_advanced: bool,
+        now: Instant,
     ) -> Result<()> {
         // HTNA algorithm - RFC 4960 Sec 7.2.4
         // Increment missIndicator of each chunks that the SACK reported missing
@@ -3443,7 +3467,8 @@ impl Association {
         // b)  In fast-recovery AND the Cumulative TSN Ack Point advanced
         //     the miss indications are incremented for all TSNs reported missing
         //     in the SACK.
-        if !self.in_fast_recovery || cum_tsn_ack_point_advanced {
+        let count_misses = !self.in_fast_recovery || cum_tsn_ack_point_advanced;
+        if count_misses && !self.rack.reordering_seen() {
             let max_tsn = if !self.in_fast_recovery {
                 // a) increment only for missing TSNs prior to the HTNA
                 htna
@@ -3470,6 +3495,7 @@ impl Association {
                             self.partial_bytes_acked = 0;
                             self.will_retransmit_fast = true;
                             self.fast_retransmit_ignores_cwnd = true;
+                            self.cwnd_reduced_at = Some(now);
 
                             trace!(
                                 "[{}] updated cwnd={} ssthresh={} inflight={} (FR)",
@@ -3984,6 +4010,8 @@ impl Association {
             self.stats.inc_fast_retrans();
             c.nsent += 1;
             self.rtt_unclear_before = Some(self.my_next_tsn);
+            c.since = Some(now);
+            c.lost = false;
             c.retransmit = false;
             trace!(
                 "[{}] fast-retransmit: tsn={} sent={} htna={}",
@@ -4206,7 +4234,9 @@ impl Association {
         for chunk in &mut chunks {
             let c = self.outbound_queue.get_mut(chunk.tsn).unwrap();
             c.retransmit = false;
+            c.lost = false;
             c.nsent += 1;
+            c.since = Some(now);
             chunk.nsent = c.nsent;
             self.rtt_unclear_before = Some(self.my_next_tsn);
         }

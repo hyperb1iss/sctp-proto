@@ -1042,10 +1042,10 @@ fn renegable_gap_acks_retransmit_after_t3_when_peer_reneges() {
 }
 
 #[test]
-fn lost_fast_retransmit_recovers_via_t3_and_exits_fast_recovery() {
+fn lost_fast_retransmit_is_sent_again_before_t3_and_exits_fast_recovery() {
     // Drop T1 -> trigger fast RTX of T1 -> ALSO drop the fast-retransmitted T1!
-    // Verify A does not spuriously fast-RTX again, recovers via T3-rtx, exits fast recovery,
-    // and delivers all messages including post-recovery traffic.
+    // Verify A notices that by time, without T3-rtx, exits fast recovery, and delivers all
+    // messages including post-recovery traffic.
     let mut net = SimNet::handshake_with_configs(
         EndpointConfig::new(),
         EndpointConfig::new(),
@@ -1089,12 +1089,15 @@ fn lost_fast_retransmit_recovers_via_t3_and_exits_fast_recovery() {
     );
     assert_eq!(net.a.assoc().stats().get_num_fast_retrans(), 1);
 
-    // DROP fast_rtx[0]! Now let T3-rtx recover T1 and complete delivery.
-    let deadline = net.a.poll_timeout().expect("T3-rtx must remain armed");
+    // DROP fast_rtx[0]! Loss detection by time sends T1 again and completes delivery.
+    let deadline = net
+        .a
+        .poll_timeout()
+        .expect("a retransmission timer must be armed");
     net.now = deadline;
     net.a.handle_timeout(net.now);
-    assert_eq!(net.a.assoc().stats().get_num_t3timeouts(), 1);
     net.drive_until_idle(32);
+    assert_eq!(net.a.assoc().stats().get_num_t3timeouts(), 0);
 
     // Send one more message post-recovery to verify association is healthy and exited FR.
     net.a

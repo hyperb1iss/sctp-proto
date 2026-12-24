@@ -12,6 +12,7 @@
   * Acknowledge a FORWARD-TSN that closes a TSN gap immediately #106
   * Send one packet after a T3-rtx timeout, then slow start
   * Fast retransmit every marked DATA chunk as cwnd allows
+  * Detect lost DATA by time, also in small flights and among retransmissions (RACK)
 
 # 0.11.0
 
