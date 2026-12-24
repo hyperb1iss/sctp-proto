@@ -146,6 +146,8 @@ impl TimerTable {
 const RTO_ALPHA: u64 = 1;
 const RTO_BETA: u64 = 2;
 const RTO_BASE: u64 = 8;
+/// The clock granularity G of RTT measurements, in milliseconds.
+const RTO_GRANULARITY: f64 = 1.0;
 
 /// rtoManager manages Rtx timeout values.
 /// This is an implementation of RFC 4960 sec 6.3.1.
@@ -205,6 +207,9 @@ impl RtoManager {
                 / RTO_BASE as f64;
             self.srtt = ((RTO_BASE - RTO_ALPHA) * self.srtt + RTO_ALPHA * rtt) / RTO_BASE;
         }
+        // RFC 9260 section 6.3.1 rule G1. Without it the RTO shrinks to SRTT on a steady
+        // path, and T3-rtx expires while the SACK arrives.
+        self.rttvar = self.rttvar.max(RTO_GRANULARITY);
 
         self.rto = (self.srtt + (4.0 * self.rttvar) as u64).clamp(self.rto_min, self.rto_max);
 

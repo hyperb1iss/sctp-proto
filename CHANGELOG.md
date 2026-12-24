@@ -10,6 +10,7 @@
   * Do not raise cwnd with the SACK that ends Fast Recovery
   * Report duplicate DATA and acknowledge it immediately
   * Acknowledge DATA that closes a TSN gap immediately
+  * Keep the RTO above the RTT on paths with a steady RTT
 
 # 0.11.0
 

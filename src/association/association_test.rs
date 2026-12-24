@@ -6573,6 +6573,16 @@ fn test_timer_retransmission_cut_short_by_window_resumes_on_next_pass() {
     assert_eq!(sent(&a), [3, 3, 3]);
 }
 
+/// RFC 9260 section 6.3.1 rule G1. T3-rtx must not expire while the SACK arrives.
+#[test]
+fn test_rto_stays_above_a_steady_rtt() {
+    let mut rto_mgr = RtoManager::new(3000, 1000, 60_000);
+    for _ in 0..100 {
+        rto_mgr.set_new_rtt(2000);
+    }
+    assert_eq!(rto_mgr.get_rto(), 2004);
+}
+
 #[test]
 fn abandoned_retry_message_releases_credit_without_ack_credit() {
     let now = Instant::now();
