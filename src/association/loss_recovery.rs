@@ -100,10 +100,28 @@ impl Rack {
 pub(super) struct LossProbe {
     /// The probe timer expired.
     pub(super) due: bool,
-    /// The TSN sent again as a probe, until it is known whether that repaired a loss.
-    pub(super) tsn: Option<u32>,
-    /// An RTT was measured since the last probe.
+    /// The last probe, until it is known whether that repaired a loss.
+    last: Option<Probe>,
+    /// An RTT was measured, so there is a probe timeout.
     pub(super) rtt_measured: bool,
+}
+
+impl LossProbe {
+    pub(super) fn tsn(&self) -> Option<u32> {
+        self.last.as_ref().map(|last| last.tsn)
+    }
+}
+
+#[derive(Debug)]
+struct Probe {
+    tsn: u32,
+    sent: Instant,
+    /// How long before the probe this TSN was sent the previous time.
+    lead: Duration,
+    /// The previous time was the first, so its acknowledgement measures the RTT.
+    second: bool,
+    /// When the TSN was acknowledged.
+    acked: Option<Instant>,
 }
 
 /// Whether `a` was sent after `b`. Chunks sent at the same time left in TSN order.
@@ -212,15 +230,30 @@ impl Association {
         let timeout = Duration::from_millis(2 * self.rto_mgr.srtt).max(MIN_PROBE_TIMEOUT);
         // Section 7.2: "if the time at which an RTO would fire [...] is sooner than the computed
         // time for the PTO, then the sender schedules a TLP to be sent at that RTO time".
-        let at = now + timeout;
-        let at = self.timers.get(Timer::T3RTX).map_or(at, |t3| at.min(t3));
-        self.timers.set(Timer::Probe, Some(at));
+        let t3 = self.timers.get(Timer::T3RTX);
+        let mut at = t3.map_or(now + timeout, |t3| t3.min(now + timeout));
+        if let Some(last) = &self.loss_probe.last {
+            // If the last probe was not needed, the duplicate report for it follows the
+            // acknowledgement by about the time between the two transmissions.
+            let verdict = last
+                .acked
+                .map(|acked| acked + last.lead + self.reordering_window());
+            at = at.max(verdict.unwrap_or(at));
+        }
+        if t3.is_none_or(|t3| at <= t3) {
+            self.timers.set(Timer::Probe, Some(at));
+        }
     }
 
-    /// The highest outstanding TSN, if the two conditions of RFC 8985 section 7.3 allow a
-    /// probe: none is in flight, and an RTT was measured since the last one.
+    /// The highest outstanding TSN, unless another probe is in flight.
+    ///
+    /// RFC 8985 section 7.3 also waits for an RTT measurement since the last probe, so that
+    /// probes cannot keep SRTT from following a slower path. After one repaired loss, the next
+    /// small message would then go without a probe. Here a probe that was sent too early
+    /// measures the RTT itself, see `judge_loss_probe`.
     pub(super) fn loss_probe_candidate(&self, now: Instant) -> Option<u32> {
-        if self.loss_probe.tsn.is_some() || !self.loss_probe.rtt_measured {
+        let last = self.loss_probe.last.as_ref();
+        if last.is_some_and(|last| last.acked.is_none()) || !self.loss_probe.rtt_measured {
             return None;
         }
         let tsn = self.outbound_queue.highest_outstanding_tsn()?;
@@ -240,11 +273,20 @@ impl Association {
         let Some(tsn) = self.loss_probe_candidate(now) else {
             return raw_packets;
         };
-        self.loss_probe.tsn = Some(tsn);
-        self.loss_probe.rtt_measured = false;
+        if self.loss_probe.last.is_some() {
+            // No duplicate report came for the last one.
+            self.on_loss_repaired_by_probe(now);
+        }
         self.stats.inc_loss_probes();
 
         let c = self.outbound_queue.get_mut(tsn).unwrap();
+        self.loss_probe.last = Some(Probe {
+            tsn,
+            sent: now,
+            lead: now.saturating_duration_since(c.since.unwrap_or(now)),
+            second: c.nsent == 1,
+            acked: None,
+        });
         // No TSN above this one is outstanding, so the others may still measure the RTT (RFC 9260
         // section 6.3.1 rule C5).
         c.nsent += 1;
@@ -269,16 +311,32 @@ impl Association {
     /// RFC 8985 section 7.4.2: a duplicate report shows that the probe was not needed. If
     /// later DATA is acknowledged without one, the probe repaired a loss.
     pub(super) fn judge_loss_probe(&mut self, sack: &ChunkSelectiveAck, now: Instant) {
-        let Some(tsn) = self.loss_probe.tsn else {
+        let Some(last) = &mut self.loss_probe.last else {
             return;
         };
-        if sack.duplicate_tsn.contains(&tsn) {
-            self.loss_probe.tsn = None;
-        } else if sna32gt(sack.cumulative_tsn_ack, tsn) {
-            self.loss_probe.tsn = None;
-            if !self.in_fast_recovery {
-                self.reduce_cwnd(now);
+        if sack.duplicate_tsn.contains(&last.tsn) {
+            // An acknowledgement before the duplicate arrived was for the first transmission,
+            // which was only late. So it is not ambiguous, unlike in RFC 9260 section 6.3.1
+            // rule C5, and measures the RTT.
+            if let (Some(acked), true) = (last.acked, last.second) {
+                let rtt = last.lead + acked.saturating_duration_since(last.sent);
+                self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
             }
+            self.loss_probe.last = None;
+        } else if sna32gt(sack.cumulative_tsn_ack, last.tsn) {
+            self.on_loss_repaired_by_probe(now);
+        } else if last.acked.is_none() {
+            let chunk = self.outbound_queue.get(last.tsn);
+            if sack.cumulative_tsn_ack == last.tsn || chunk.is_some_and(|c| c.acked) {
+                last.acked = Some(now);
+            }
+        }
+    }
+
+    fn on_loss_repaired_by_probe(&mut self, now: Instant) {
+        self.loss_probe.last = None;
+        if !self.in_fast_recovery {
+            self.reduce_cwnd(now);
         }
     }
 
@@ -286,6 +344,6 @@ impl Association {
     pub(super) fn cancel_loss_probe(&mut self) {
         self.timers.stop(Timer::Probe);
         self.loss_probe.due = false;
-        self.loss_probe.tsn = None;
+        self.loss_probe.last = None;
     }
 }

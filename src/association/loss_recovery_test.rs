@@ -285,6 +285,9 @@ fn test_loss_probe_lets_rack_find_the_other_losses() -> Result<()> {
     assert_eq!(sent, [[4]]);
     a.handle_sack(&gap_sack(1, 3, 3), at + RTT)?;
     assert_eq!(sent_tsns(&mut a, at + RTT), [[2], [3]]);
+
+    // Those are the new tail, and the first probe is no longer in flight.
+    assert_eq!(probe(&mut a).1, [[3]]);
     assert_eq!(a.stats.get_num_t3timeouts(), 0);
     Ok(())
 }
@@ -316,20 +319,69 @@ fn test_only_one_loss_probe_is_in_flight() -> Result<()> {
     Ok(())
 }
 
-/// RFC 8985 section 7.3 condition 2.
+/// A small message is probed right after a repaired loss, once a duplicate report for the
+/// last probe would have arrived.
 #[test]
-fn test_next_loss_probe_waits_for_an_rtt_measurement() -> Result<()> {
+fn test_successive_messages_are_probed() -> Result<()> {
     let (mut a, _) = flight_with_measured_rtt(1)?;
+    a.cwnd = 12_000;
+    let (at, _) = probe(&mut a);
+    let acked = at + RTT;
+    a.handle_sack(&cumulative_sack(2), acked)?;
+    assert_eq!(write_and_send(&mut a, acked), [[3]]);
+    let (next, sent) = probe(&mut a);
+    assert_eq!(
+        (next, sent),
+        (acked + 3 * RTT + REORDERING_WINDOW, vec![vec![3]])
+    );
+    // The missing report means that the first probe repaired a loss.
+    assert_eq!(a.cwnd, 6000);
+    assert_eq!(a.stats.get_num_t3timeouts(), 0);
+    Ok(())
+}
+
+/// The purpose of RFC 8985 section 7.3 condition 2: probes must not keep SRTT from following
+/// a path that became slower, or every message would be sent twice from then on.
+#[test]
+fn test_early_loss_probes_measure_a_slower_path() -> Result<()> {
+    let (mut a, mut now) = flight_with_measured_rtt(1)?;
+    a.handle_sack(&cumulative_sack(2), now)?;
+    let slower = 5 * RTT;
+    for tsn in 3..=30 {
+        let sent = now;
+        assert_eq!(write_and_send(&mut a, now), [[tsn]]);
+        let probed = a.timers.get(Timer::Probe).filter(|at| *at < sent + slower);
+        if let Some(at) = probed {
+            a.handle_timeout(at);
+            assert_eq!(sent_tsns(&mut a, at), [[tsn]]);
+        }
+        now = sent + slower;
+        let mut sack = cumulative_sack(tsn);
+        a.handle_sack(&sack, now)?;
+        if let Some(at) = probed {
+            now = at + slower;
+            sack.duplicate_tsn = vec![tsn];
+            a.handle_sack(&sack, now)?;
+        }
+    }
+    // SRTT passes half the new RTT with the fourth sample.
+    assert_eq!(a.stats.get_num_loss_probes(), 4);
+    assert!(a.rto_mgr.srtt > 450);
+    assert_eq!((a.cwnd, a.stats.get_num_t3timeouts()), (2400, 0));
+    Ok(())
+}
+
+/// Which transmission of a retransmitted chunk was acknowledged stays ambiguous.
+#[test]
+fn test_loss_probe_of_a_retransmission_measures_no_rtt() -> Result<()> {
+    let (mut a, _) = flight_with_measured_rtt(1)?;
+    a.outbound_queue.get_mut(2).unwrap().nsent = 2;
     let (at, _) = probe(&mut a);
     let mut sack = cumulative_sack(2);
+    a.handle_sack(&sack, at + 3 * RTT)?;
     sack.duplicate_tsn = vec![2];
-    a.handle_sack(&sack, at + RTT)?;
-    assert_eq!(write_and_send(&mut a, at + RTT), [[3]]);
-    assert_eq!(a.timers.get(Timer::Probe), None);
-
-    a.handle_sack(&cumulative_sack(3), at + 2 * RTT)?;
-    assert_eq!(write_and_send(&mut a, at + 2 * RTT), [[4]]);
-    assert!(a.timers.get(Timer::Probe).is_some());
+    a.handle_sack(&sack, at + 5 * RTT)?;
+    assert_eq!(a.rto_mgr.srtt, 100);
     Ok(())
 }
 

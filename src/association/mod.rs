@@ -2775,7 +2775,8 @@ impl Association {
             }
         }
 
-        self.rack.on_sack(d, self.loss_probe.tsn, self.my_next_tsn);
+        self.rack
+            .on_sack(d, self.loss_probe.tsn(), self.my_next_tsn);
         self.process_fast_retransmission(
             d.cumulative_tsn_ack,
             htna,

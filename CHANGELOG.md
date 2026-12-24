@@ -16,6 +16,7 @@
   * Ask for an immediate SACK at the end of each burst of DATA
   * Detect lost DATA by time, also in small flights and among retransmissions (RACK)
   * Probe for lost DATA at the end of a flight before T3-rtx expires (TLP)
+  * Probe small messages in a row by measuring the RTT with early probes
 
 # 0.11.0
 
