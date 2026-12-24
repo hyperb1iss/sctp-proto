@@ -11,6 +11,7 @@
   * Bound how long a retransmission timer backs off with `with_max_timer_backoff_ms` #105
   * Acknowledge a FORWARD-TSN that closes a TSN gap immediately #106
   * Send one packet after a T3-rtx timeout, then slow start
+  * Fast retransmit every marked DATA chunk as cwnd allows
 
 # 0.11.0
 
