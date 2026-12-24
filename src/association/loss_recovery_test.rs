@@ -173,7 +173,7 @@ fn test_rack_window_follows_duplicate_reports() -> Result<()> {
     };
     let mut windows = vec![];
     for (acked, next) in [(1, 5), (2, 5), (3, 5), (4, 8), (6, 8), (7, 9), (8, 10)] {
-        a.rack.on_sack(&report(acked), next);
+        a.rack.on_sack(&report(acked), None, next);
         windows.push(a.reordering_window().as_millis());
     }
     assert_eq!(windows, [50, 50, 50, 75, 75, 100, 100]);
@@ -215,6 +215,173 @@ fn test_reordering_suspends_the_three_miss_rule() -> Result<()> {
         a.handle_timeout(lost_at);
         assert_eq!(sent_tsns(&mut a, lost_at).len(), 1 - sent);
     }
+    Ok(())
+}
+
+/// TSN 1 was acknowledged after one RTT, at the returned time. `count` chunks remain.
+fn flight_with_measured_rtt(count: u32) -> Result<(Association, Instant)> {
+    let start = Instant::now();
+    let mut a = flight(count + 1, start);
+    a.handle_sack(&cumulative_sack(1), start + RTT)?;
+    Ok((a, start + RTT))
+}
+
+/// Lets the probe timer expire. Returns when, and the TSNs that leave.
+fn probe(a: &mut Association) -> (Instant, Vec<Vec<u32>>) {
+    let at = a.timers.get(Timer::Probe).expect("probe timer");
+    assert_eq!(a.poll_timeout(), Some(at));
+    a.handle_timeout(at);
+    (at, sent_tsns(a, at))
+}
+
+fn write_and_send(a: &mut Association, now: Instant) -> Vec<Vec<u32>> {
+    a.stream(1).unwrap().write(b"next").unwrap();
+    sent_tsns(a, now)
+}
+
+#[test]
+fn test_loss_probe_repairs_a_lost_tail_and_reduces_cwnd() -> Result<()> {
+    let (mut a, start) = flight_with_measured_rtt(9)?;
+    let (at, sent) = probe(&mut a);
+    assert_eq!((at, sent), (start + 2 * RTT, vec![vec![10]]));
+    // The probe restarts T3-rtx, which stays the last resort.
+    assert_eq!(a.timers.get(Timer::Probe), None);
+    let rto = Duration::from_millis(a.rto_mgr.get_rto());
+    assert_eq!(a.timers.get(Timer::T3RTX), Some(at + rto));
+
+    // It only repaired a loss if later DATA is acknowledged without a duplicate report.
+    a.handle_sack(&cumulative_sack(10), at + RTT)?;
+    assert_eq!(a.cwnd, 10 * 1200);
+    assert_eq!(write_and_send(&mut a, at + RTT), [[11]]);
+    a.handle_sack(&cumulative_sack(11), at + 2 * RTT)?;
+    assert_eq!(a.cwnd, 5 * 1200);
+    assert_eq!(a.stats.get_num_t3timeouts(), 0);
+    Ok(())
+}
+
+#[test]
+fn test_unneeded_loss_probe_keeps_cwnd() -> Result<()> {
+    let (mut a, _) = flight_with_measured_rtt(9)?;
+    a.rack.window_quarters = None;
+    let (at, _) = probe(&mut a);
+    let mut sack = cumulative_sack(10);
+    a.handle_sack(&sack, at + RTT / 2)?;
+    sack.duplicate_tsn = vec![10];
+    a.handle_sack(&sack, at + RTT)?;
+    // The peer reports duplicates, but this one shows no reordering.
+    assert_eq!(a.rack.window_quarters, Some(1));
+
+    write_and_send(&mut a, at + RTT);
+    a.handle_sack(&cumulative_sack(11), at + 2 * RTT)?;
+    assert_eq!(a.cwnd, 10 * 1200);
+    Ok(())
+}
+
+/// RFC 8985 section 7.4.1.
+#[test]
+fn test_loss_probe_lets_rack_find_the_other_losses() -> Result<()> {
+    let (mut a, _) = flight_with_measured_rtt(3)?;
+    let (at, sent) = probe(&mut a);
+    assert_eq!(sent, [[4]]);
+    a.handle_sack(&gap_sack(1, 3, 3), at + RTT)?;
+    assert_eq!(sent_tsns(&mut a, at + RTT), [[2], [3]]);
+    assert_eq!(a.stats.get_num_t3timeouts(), 0);
+    Ok(())
+}
+
+/// RACK cannot see a loss when nothing was sent after it, also in Fast Recovery.
+#[test]
+fn test_loss_probe_repairs_a_lost_retransmission_at_the_tail() -> Result<()> {
+    let (mut a, start) = flight_with_measured_rtt(2)?;
+    a.handle_sack(&gap_sack(1, 2, 2), start)?;
+    let lost_at = a.timers.get(Timer::Rack).expect("undecided chunk");
+    a.handle_timeout(lost_at);
+    assert_eq!(sent_tsns(&mut a, lost_at), [[2]]);
+    assert!(a.in_fast_recovery);
+    assert_eq!(probe(&mut a), (lost_at + 2 * RTT, vec![vec![2]]));
+    Ok(())
+}
+
+/// RFC 8985 section 7.3 condition 1.
+#[test]
+fn test_only_one_loss_probe_is_in_flight() -> Result<()> {
+    let (mut a, _) = flight_with_measured_rtt(3)?;
+    let (at, sent) = probe(&mut a);
+    assert_eq!(sent, [[4]]);
+    // An RTT measurement alone does not allow another probe.
+    assert_eq!(write_and_send(&mut a, at), [[5]]);
+    a.handle_sack(&gap_sack(1, 4, 4), at + RTT)?;
+    assert!(a.loss_probe.rtt_measured);
+    assert_eq!(a.timers.get(Timer::Probe), None);
+    Ok(())
+}
+
+/// RFC 8985 section 7.3 condition 2.
+#[test]
+fn test_next_loss_probe_waits_for_an_rtt_measurement() -> Result<()> {
+    let (mut a, _) = flight_with_measured_rtt(1)?;
+    let (at, _) = probe(&mut a);
+    let mut sack = cumulative_sack(2);
+    sack.duplicate_tsn = vec![2];
+    a.handle_sack(&sack, at + RTT)?;
+    assert_eq!(write_and_send(&mut a, at + RTT), [[3]]);
+    assert_eq!(a.timers.get(Timer::Probe), None);
+
+    a.handle_sack(&cumulative_sack(3), at + 2 * RTT)?;
+    assert_eq!(write_and_send(&mut a, at + 2 * RTT), [[4]]);
+    assert!(a.timers.get(Timer::Probe).is_some());
+    Ok(())
+}
+
+#[test]
+fn test_loss_probe_respects_partial_reliability() -> Result<()> {
+    let (mut a, _) = flight_with_measured_rtt(1)?;
+    a.use_forward_tsn = true;
+    a.stream(1)?
+        .set_reliability_params(false, ReliabilityType::Rexmit, 0)?;
+    let now = a.timers.get(Timer::Probe).expect("probe timer") - RTT;
+    a.handle_sack(&cumulative_sack(2), now)?;
+    assert_eq!(write_and_send(&mut a, now), [[3]]);
+    assert_eq!(a.timers.get(Timer::Probe), None);
+    Ok(())
+}
+
+#[test]
+fn test_no_loss_probe_when_t3_expires_first() -> Result<()> {
+    let (mut a, now) = flight_with_measured_rtt(1)?;
+    a.timers.set(Timer::T3RTX, Some(now + 2 * RTT));
+    write_and_send(&mut a, now);
+    assert_eq!(a.timers.get(Timer::Probe), None);
+    Ok(())
+}
+
+/// A chunk that cwnd held back leaves as the probe, and only once.
+#[test]
+fn test_loss_probe_can_be_the_retransmission() -> Result<()> {
+    let (mut a, _) = flight_with_measured_rtt(1)?;
+    a.outbound_queue.get_mut(2).unwrap().lost = true;
+    a.fast_retransmit_blocked = true;
+    let (at, sent) = probe(&mut a);
+    assert_eq!(sent, [[2]]);
+    a.handle_sack(&cumulative_sack(1), at)?;
+    assert!(sent_tsns(&mut a, at).is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_t3_ends_a_loss_probe() -> Result<()> {
+    let (mut a, _) = flight_with_measured_rtt(1)?;
+    probe(&mut a);
+    let t3 = a.timers.get(Timer::T3RTX).expect("T3-rtx");
+    a.handle_timeout(t3);
+    assert_eq!(sent_tsns(&mut a, t3), [[2]]);
+    assert_eq!(a.timers.get(Timer::Probe), None);
+    // T3-rtx reduced cwnd already.
+    a.ssthresh = 50_000;
+    a.handle_sack(&cumulative_sack(2), t3 + RTT)?;
+    write_and_send(&mut a, t3 + RTT);
+    a.handle_sack(&cumulative_sack(3), t3 + 2 * RTT)?;
+    assert_eq!(a.ssthresh, 50_000);
     Ok(())
 }
 

@@ -295,6 +295,14 @@ impl OutboundQueue {
         })
     }
 
+    pub(crate) fn highest_outstanding_tsn(&self) -> Option<u32> {
+        let outstanding = |tsn: &u32| {
+            let chunk = self.inflight.get(*tsn);
+            chunk.is_some_and(|c| !c.acked && !c.abandoned)
+        };
+        self.inflight.sorted.iter().copied().rfind(outstanding)
+    }
+
     pub(crate) fn inflight_len(&self) -> usize {
         self.inflight.len()
     }
