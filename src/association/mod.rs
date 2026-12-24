@@ -245,6 +245,7 @@ pub struct Association {
     // cwnd held back marked chunks. The next SACK tries them again.
     fast_retransmit_blocked: bool,
     rack: loss_recovery::Rack,
+    loss_probe: loss_recovery::LossProbe,
     // When Fast Recovery last reduced cwnd.
     cwnd_reduced_at: Option<Instant>,
     will_retransmit_reconfig: bool,
@@ -383,6 +384,7 @@ impl Default for Association {
             fast_retransmit_ignores_cwnd: false,
             fast_retransmit_blocked: false,
             rack: Default::default(),
+            loss_probe: Default::default(),
             cwnd_reduced_at: None,
             will_retransmit_reconfig: false,
 
@@ -825,6 +827,8 @@ impl Association {
                 self.on_ack_timeout();
             } else if timer == Timer::Rack {
                 self.detect_losses(now);
+            } else if timer == Timer::Probe {
+                self.loss_probe.due = true;
             } else if failure {
                 self.on_retransmission_failure(timer);
             } else {
@@ -2764,7 +2768,7 @@ impl Association {
             }
         }
 
-        self.rack.on_sack(d, self.my_next_tsn);
+        self.rack.on_sack(d, self.loss_probe.tsn, self.my_next_tsn);
         self.process_fast_retransmission(
             d.cumulative_tsn_ack,
             htna,
@@ -2813,6 +2817,10 @@ impl Association {
         }
 
         self.postprocess_sack(state, cum_tsn_ack_point_advanced, now);
+        self.judge_loss_probe(d, now);
+        if cum_tsn_ack_point_advanced || total_bytes_acked > 0 {
+            self.schedule_loss_probe(now);
+        }
 
         Ok(vec![])
     }
@@ -3275,6 +3283,7 @@ impl Association {
                         if let Some(since) = &c.since {
                             let rtt = now.duration_since(*since);
                             let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
+                            self.loss_probe.rtt_measured = true;
                             trace!(
                                 "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
                                 self.side,
@@ -3334,6 +3343,7 @@ impl Association {
                             if let Some(since) = &c.since {
                                 let rtt = now.duration_since(*since);
                                 let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
+                                self.loss_probe.rtt_measured = true;
                                 trace!(
                                     "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
                                     self.side,
@@ -3750,6 +3760,7 @@ impl Association {
                 raw_packets = self.gather_data_packets_to_retransmit(raw_packets, now);
                 // Decide fast-recovery abandonment before selecting any pending tail.
                 raw_packets = self.gather_outbound_fast_retransmission_packets(raw_packets, now);
+                raw_packets = self.gather_outbound_loss_probe(raw_packets, now);
                 raw_packets = self.gather_outbound_data_and_reconfig_packets(raw_packets, now);
                 // Pending timed DATA can expire without receiving a TSN. Release
                 // any reset it was holding back in this same poll.
@@ -3763,6 +3774,7 @@ impl Association {
             | AssociationState::ShutdownReceived => {
                 raw_packets = self.gather_data_packets_to_retransmit(raw_packets, now);
                 raw_packets = self.gather_outbound_fast_retransmission_packets(raw_packets, now);
+                raw_packets = self.gather_outbound_loss_probe(raw_packets, now);
                 raw_packets = self.gather_outbound_sack_packets(raw_packets);
                 raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets);
                 self.gather_outbound_shutdown_packets(raw_packets, now)
@@ -3874,6 +3886,7 @@ impl Association {
             trace!("[{}] T3-rtx timer start (pt1)", self.side);
             self.timers
                 .restart_if_stale(Timer::T3RTX, now, self.rto_mgr.get_rto());
+            self.schedule_loss_probe(now);
 
             for p in &self.bundle_data_chunks_into_packets(chunks) {
                 if let Ok(raw) = p.marshal() {
@@ -4022,6 +4035,9 @@ impl Association {
         let first = chunks.first().map(|c| c.tsn);
         if first.is_some() && first == self.outbound_queue.earliest_outstanding_tsn() {
             self.timers.start(Timer::T3RTX, now, self.rto_mgr.get_rto());
+        }
+        if !chunks.is_empty() {
+            self.schedule_loss_probe(now);
         }
         for p in &self.bundle_data_chunks_into_packets(chunks) {
             if let Ok(raw) = p.marshal() {
@@ -4376,15 +4392,8 @@ impl Association {
         }
     }
 
-    /// Evaluate retry candidates or messages whose lifetime expired.
-    /// Abandoning a message also drops its unsent tail.
-    fn abandon_if_needed(&mut self, tsn: u32, now: Instant) -> bool {
-        let Some(c) = self.outbound_queue.get(tsn) else {
-            return false;
-        };
-        if c.abandoned {
-            return true;
-        }
+    /// Whether partial reliability forbids sending this chunk again.
+    fn may_not_retransmit(&self, c: &ChunkPayloadData, now: Instant) -> bool {
         if !self.use_forward_tsn {
             return false;
         }
@@ -4399,13 +4408,24 @@ impl Association {
         }) else {
             return false;
         };
-        let expired = match reliability_type {
+        match reliability_type {
             // nsent includes the original send; maxRTX counts only retries.
             ReliabilityType::Rexmit => c.nsent > reliability_value,
             ReliabilityType::Timed => c.deadline.is_some_and(|deadline| now >= deadline),
             ReliabilityType::Reliable => false,
+        }
+    }
+
+    /// Evaluate retry candidates or messages whose lifetime expired.
+    /// Abandoning a message also drops its unsent tail.
+    fn abandon_if_needed(&mut self, tsn: u32, now: Instant) -> bool {
+        let Some(c) = self.outbound_queue.get(tsn) else {
+            return false;
         };
-        if !expired {
+        if c.abandoned {
+            return true;
+        }
+        if !self.may_not_retransmit(c, now) {
             return false;
         }
         let message_id = c.message_id;
@@ -4607,6 +4627,7 @@ impl Association {
 
             Timer::T3RTX => {
                 self.stats.inc_t3timeouts();
+                self.cancel_loss_probe();
 
                 // RFC 4960 sec 6.3.3
                 //  E1)  For the destination address for which the timer expires, adjust

@@ -4,7 +4,7 @@ use std::time::Instant;
 use crate::config::{RTO_INITIAL, RTO_MAX, RTO_MIN};
 
 pub(crate) const ACK_INTERVAL: u64 = 200;
-const TIMER_COUNT: usize = 7;
+const TIMER_COUNT: usize = 8;
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq)]
 pub(crate) enum Timer {
@@ -15,6 +15,7 @@ pub(crate) enum Timer {
     Reconfig = 4,
     Ack = 5,
     Rack = 6,
+    Probe = 7,
 }
 
 impl Timer {
@@ -26,6 +27,7 @@ impl Timer {
         Timer::Reconfig,
         Timer::Ack,
         Timer::Rack,
+        Timer::Probe,
     ];
 }
 
@@ -69,6 +71,7 @@ impl TimerTable {
                 max_init_retransmits, //Reconfig
                 None,                 //Ack (unlimited)
                 None,                 //Rack (unlimited)
+                None,                 //Probe (unlimited)
             ],
             rto_max,
             ..Default::default()

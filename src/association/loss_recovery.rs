@@ -1,9 +1,12 @@
-//! Loss detection by time (RACK), from RFC 8985 section 6.
+//! Loss detection by time (RACK) and tail loss probes (TLP), from RFC 8985.
 //!
 //! Three miss indications need three later chunks to arrive, which a small message never
 //! has. RACK calls a chunk lost once a chunk sent after it was delivered and a short time
 //! for reordering has passed. That also covers retransmissions, which the three-miss rule
 //! never counts. Lost chunks leave as fast retransmissions.
+//!
+//! When the last chunks of a flight are lost, nothing sent later can arrive. After two RTTs
+//! of silence the highest TSN is sent again. The SACK for that probe tells RACK about the rest.
 
 use super::*;
 
@@ -13,7 +16,10 @@ const MIN_REORDERING_WINDOW: Duration = Duration::from_millis(1);
 /// Upper bound of the reordering window: the smoothed RTT.
 const MAX_WINDOW_QUARTERS: u32 = 4;
 
-/// State of RFC 8985 section 5.3.
+/// Lower bound of the probe timeout, against timer granularity and scheduling delays.
+const MIN_PROBE_TIMEOUT: Duration = Duration::from_millis(10);
+
+/// State of RFC 8985 section 5.3 for RACK.
 #[derive(Debug, Default)]
 pub(super) struct Rack {
     /// The most recently sent chunk that was delivered: when it was sent, and its TSN.
@@ -53,15 +59,22 @@ impl Rack {
     }
 
     /// RFC 8985 section 6.2 step 4. A duplicate report means that a chunk was sent again too
-    /// early, so the window grows, once per round trip.
-    pub(super) fn on_sack(&mut self, sack: &ChunkSelectiveAck, my_next_tsn: u32) {
+    /// early, so the window grows, once per round trip. A report for `probe` says nothing about
+    /// reordering.
+    pub(super) fn on_sack(
+        &mut self,
+        sack: &ChunkSelectiveAck,
+        probe: Option<u32>,
+        my_next_tsn: u32,
+    ) {
         self.round_end
             .take_if(|end| sna32gte(sack.cumulative_tsn_ack.wrapping_add(1), *end));
         if sack.duplicate_tsn.is_empty() {
             return;
         }
         let quarters = self.window_quarters.get_or_insert(1);
-        if self.round_end.is_none() {
+        let too_early = sack.duplicate_tsn.iter().any(|tsn| Some(*tsn) != probe);
+        if too_early && self.round_end.is_none() {
             self.round_end = Some(my_next_tsn);
             self.recoveries_left = 16;
             *quarters = MAX_WINDOW_QUARTERS.min(*quarters + 1);
@@ -80,6 +93,17 @@ impl Rack {
     pub(super) fn reordering_seen(&self) -> bool {
         self.window_quarters > Some(1)
     }
+}
+
+/// State of RFC 8985 section 5.3 for tail loss probes.
+#[derive(Debug, Default)]
+pub(super) struct LossProbe {
+    /// The probe timer expired.
+    pub(super) due: bool,
+    /// The TSN sent again as a probe, until it is known whether that repaired a loss.
+    pub(super) tsn: Option<u32>,
+    /// An RTT was measured since the last probe.
+    pub(super) rtt_measured: bool,
 }
 
 /// Whether `a` was sent after `b`. Chunks sent at the same time left in TSN order.
@@ -160,6 +184,10 @@ impl Association {
         } else if lost_retransmission.is_none() || lost_retransmission < self.cwnd_reduced_at {
             return;
         }
+        self.reduce_cwnd(now);
+    }
+
+    fn reduce_cwnd(&mut self, now: Instant) {
         self.ssthresh = core::cmp::max(self.cwnd / 2, 4 * self.mtu);
         self.cwnd = core::cmp::min(self.cwnd, self.ssthresh);
         self.partial_bytes_acked = 0;
@@ -168,5 +196,96 @@ impl Association {
             "[{}] updated cwnd={} ssthresh={} (RACK)",
             self.side, self.cwnd, self.ssthresh
         );
+    }
+
+    /// Starts the probe timer after new DATA, a fast retransmission or an acknowledgement.
+    ///
+    /// RFC 8985 section 7.2 schedules no probe in Fast Recovery or with gaps, where TCP has
+    /// other ways to repair a tail. Here a lost retransmission at the tail would wait for
+    /// T3-rtx, so it is probed as well. The I bit on the last chunk of a burst makes an
+    /// allowance for a delayed SACK unnecessary.
+    pub(super) fn schedule_loss_probe(&mut self, now: Instant) {
+        self.timers.stop(Timer::Probe);
+        if self.loss_probe_candidate(now).is_none() {
+            return;
+        }
+        let timeout = Duration::from_millis(2 * self.rto_mgr.srtt).max(MIN_PROBE_TIMEOUT);
+        if self
+            .timers
+            .get(Timer::T3RTX)
+            .is_none_or(|t3| now + timeout < t3)
+        {
+            self.timers.set(Timer::Probe, Some(now + timeout));
+        }
+    }
+
+    /// The highest outstanding TSN, if the two conditions of RFC 8985 section 7.3 allow a
+    /// probe: none is in flight, and an RTT was measured since the last one.
+    fn loss_probe_candidate(&self, now: Instant) -> Option<u32> {
+        if self.loss_probe.tsn.is_some() || !self.loss_probe.rtt_measured {
+            return None;
+        }
+        let tsn = self.outbound_queue.highest_outstanding_tsn()?;
+        let c = self.outbound_queue.get(tsn)?;
+        (!self.may_not_retransmit(c, now)).then_some(tsn)
+    }
+
+    /// RFC 8985 section 7.3. A probe may exceed cwnd by one packet.
+    pub(super) fn gather_outbound_loss_probe(
+        &mut self,
+        mut raw_packets: Vec<Bytes>,
+        now: Instant,
+    ) -> Vec<Bytes> {
+        if !core::mem::take(&mut self.loss_probe.due) {
+            return raw_packets;
+        }
+        let Some(tsn) = self.loss_probe_candidate(now) else {
+            return raw_packets;
+        };
+        self.loss_probe.tsn = Some(tsn);
+        self.loss_probe.rtt_measured = false;
+        self.stats.inc_loss_probes();
+
+        let c = self.outbound_queue.get_mut(tsn).unwrap();
+        // No TSN above this one is outstanding, so the others may still measure the RTT (RFC 9260
+        // section 6.3.1 rule C5).
+        c.nsent += 1;
+        c.since = Some(now);
+        c.lost = false;
+        c.retransmit = false;
+        trace!("[{}] loss probe: tsn={} sent={}", self.side, tsn, c.nsent);
+        let chunks = vec![c.clone()];
+        for p in &self.bundle_data_chunks_into_packets(chunks) {
+            if let Ok(raw) = p.marshal() {
+                raw_packets.push(raw);
+            } else {
+                warn!("[{}] failed to serialize a loss probe", self.side);
+            }
+        }
+        self.timers.start(Timer::T3RTX, now, self.rto_mgr.get_rto());
+        raw_packets
+    }
+
+    /// RFC 8985 section 7.4.2: a duplicate report shows that the probe was not needed. If
+    /// later DATA is acknowledged without one, the probe repaired a loss.
+    pub(super) fn judge_loss_probe(&mut self, sack: &ChunkSelectiveAck, now: Instant) {
+        let Some(tsn) = self.loss_probe.tsn else {
+            return;
+        };
+        if sack.duplicate_tsn.contains(&tsn) {
+            self.loss_probe.tsn = None;
+        } else if sna32gt(sack.cumulative_tsn_ack, tsn) {
+            self.loss_probe.tsn = None;
+            if !self.in_fast_recovery {
+                self.reduce_cwnd(now);
+            }
+        }
+    }
+
+    /// T3-rtx sends everything outstanding again and reduces cwnd further.
+    pub(super) fn cancel_loss_probe(&mut self) {
+        self.timers.stop(Timer::Probe);
+        self.loss_probe.due = false;
+        self.loss_probe.tsn = None;
     }
 }
