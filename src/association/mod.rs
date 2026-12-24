@@ -62,6 +62,7 @@ use std::time::Instant;
 use thiserror::Error;
 
 mod loss_recovery;
+mod spurious_timeout;
 pub(crate) mod state;
 pub(crate) mod stats;
 pub(crate) mod stream;
@@ -72,6 +73,9 @@ mod association_test;
 
 #[cfg(test)]
 mod loss_recovery_test;
+
+#[cfg(test)]
+mod spurious_timeout_test;
 
 #[cfg(test)]
 mod timed_reliability_test;
@@ -246,6 +250,7 @@ pub struct Association {
     fast_retransmit_blocked: bool,
     rack: loss_recovery::Rack,
     loss_probe: loss_recovery::LossProbe,
+    spurious_timeout: spurious_timeout::SpuriousTimeout,
     // When Fast Recovery last reduced cwnd.
     cwnd_reduced_at: Option<Instant>,
     will_retransmit_reconfig: bool,
@@ -385,6 +390,7 @@ impl Default for Association {
             fast_retransmit_blocked: false,
             rack: Default::default(),
             loss_probe: Default::default(),
+            spurious_timeout: Default::default(),
             cwnd_reduced_at: None,
             will_retransmit_reconfig: false,
 
@@ -2737,6 +2743,7 @@ impl Association {
         }
 
         // Process selective ack
+        let previous_cumulative_tsn = self.cumulative_tsn_ack_point;
         let outstanding_before = self.outbound_queue.inflight_bytes();
         let (bytes_acked_per_stream, htna) = self.process_selective_ack(d, now)?;
         // Peer delivery earns congestion credit even after its stream was reset.
@@ -2826,6 +2833,7 @@ impl Association {
 
         self.postprocess_sack(state, cum_tsn_ack_point_advanced, now);
         self.judge_loss_probe(d, now);
+        self.detect_spurious_timeout(d, previous_cumulative_tsn);
         if cum_tsn_ack_point_advanced || total_bytes_acked > 0 {
             self.schedule_loss_probe(now);
         }
@@ -3502,6 +3510,7 @@ impl Association {
                             //     destination address(es) to which the missing DATA chunks were
                             //     last sent, according to the formula described in Section 7.2.3.
                             self.in_fast_recovery = true;
+                            self.spurious_timeout.give_up();
                             self.fast_recover_exit_point = htna;
                             self.ssthresh = core::cmp::max(self.cwnd / 2, 4 * self.mtu);
                             self.cwnd = self.ssthresh;
@@ -4024,6 +4033,7 @@ impl Association {
 
             outstanding += len;
             self.stats.inc_fast_retrans();
+            self.spurious_timeout.on_resend(c, self.my_next_tsn);
             c.nsent += 1;
             self.rtt_unclear_before = Some(self.my_next_tsn);
             c.since = Some(now);
@@ -4256,6 +4266,7 @@ impl Association {
             let c = self.outbound_queue.get_mut(chunk.tsn).unwrap();
             c.retransmit = false;
             c.lost = false;
+            self.spurious_timeout.on_resend(c, self.my_next_tsn);
             c.nsent += 1;
             c.since = Some(now);
             chunk.nsent = c.nsent;
@@ -4437,6 +4448,7 @@ impl Association {
             return false;
         }
         let message_id = c.message_id;
+        self.spurious_timeout.give_up();
         trace!("[{}] abandoning message containing tsn={}", self.side, tsn);
         if let Some((id, bytes)) = self.outbound_queue.abandon(tsn, &mut self.my_next_tsn) {
             self.release_abandoned_buffer(id, message_id, bytes);
@@ -4648,6 +4660,7 @@ impl Association {
                 //      ssthresh = max(cwnd/2, 4*MTU)
                 //      cwnd = 1*MTU
 
+                self.on_possibly_spurious_timeout();
                 self.ssthresh = core::cmp::max(self.cwnd / 2, 4 * self.mtu);
                 self.cwnd = self.mtu;
                 // Slow start replaces Fast Recovery, during which cwnd could not grow.

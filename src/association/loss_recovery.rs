@@ -206,6 +206,7 @@ impl Association {
     }
 
     fn reduce_cwnd(&mut self, now: Instant) {
+        self.spurious_timeout.give_up();
         self.ssthresh = core::cmp::max(self.cwnd / 2, 4 * self.mtu);
         self.cwnd = core::cmp::min(self.cwnd, self.ssthresh);
         self.partial_bytes_acked = 0;
@@ -287,6 +288,7 @@ impl Association {
             second: c.nsent == 1,
             acked: None,
         });
+        self.spurious_timeout.on_resend(c, self.my_next_tsn);
         // No TSN above this one is outstanding, so the others may still measure the RTT (RFC 9260
         // section 6.3.1 rule C5).
         c.nsent += 1;
