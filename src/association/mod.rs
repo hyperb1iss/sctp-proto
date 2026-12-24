@@ -2715,6 +2715,13 @@ impl Association {
             self.cumulative_tsn_ack_point = d.cumulative_tsn_ack;
             cum_tsn_ack_point_advanced = true;
             self.on_cumulative_tsn_ack_point_advanced(total_bytes_acked, now);
+
+            // Not earlier: this SACK arrived during Fast Recovery, so it may not raise cwnd.
+            if self.in_fast_recovery && sna32gte(d.cumulative_tsn_ack, self.fast_recover_exit_point)
+            {
+                debug!("[{}] exit fast-recovery", self.side);
+                self.in_fast_recovery = false;
+            }
         }
 
         for (si, n_bytes_acked) in &bytes_acked_per_stream {
@@ -3231,11 +3238,6 @@ impl Association {
                             error!("[{}] invalid c.since", self.side);
                         }
                     }
-                }
-
-                if self.in_fast_recovery && c.tsn == self.fast_recover_exit_point {
-                    debug!("[{}] exit fast-recovery", self.side);
-                    self.in_fast_recovery = false;
                 }
             } else {
                 return Err(Error::ErrInflightQueueTsnPop);

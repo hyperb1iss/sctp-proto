@@ -9130,3 +9130,45 @@ fn test_new_data_probes_a_closed_window_when_nothing_is_outstanding() -> Result<
     }
     Ok(())
 }
+
+/// RFC 9260 section 7.2.1: cwnd grows only if "the data sender is not in Fast Recovery".
+#[test]
+fn test_sack_that_ends_fast_recovery_does_not_raise_cwnd() -> Result<()> {
+    let now = Instant::now();
+    let mut a = association_with_inflight_data(0, now);
+    a.max_payload_size = 1200;
+    a.max_send_message_size = 1200;
+    a.cwnd = 14_000;
+    a.rwnd = 1_000_000;
+    a.create_stream(1, false, PayloadProtocolIdentifier::Binary);
+    for _ in 0..40 {
+        a.stream(1)?.write(&[0; 1200])?;
+    }
+    assert!(!a.gather_outbound(now).0.is_empty());
+    let mut sack = ChunkSelectiveAck {
+        cumulative_tsn_ack: 0,
+        advertised_receiver_window_credit: 1_000_000,
+        gap_ack_blocks: vec![crate::chunk::chunk_selective_ack::GapAckBlock { start: 2, end: 2 }],
+        duplicate_tsn: vec![],
+    };
+
+    // Three SACKs report TSN 1 as missing, and one acknowledges the whole flight.
+    for end in 2..=4 {
+        sack.gap_ack_blocks[0].end = end;
+        a.handle_sack(&sack, now)?;
+    }
+    assert!(a.in_fast_recovery);
+    assert_eq!(a.cwnd, 7000);
+    sack.gap_ack_blocks.clear();
+    sack.cumulative_tsn_ack = a.my_next_tsn.wrapping_sub(1);
+    a.handle_sack(&sack, now)?;
+    assert!(!a.in_fast_recovery);
+    assert_eq!(a.cwnd, 7000);
+
+    // The next flight raises it again.
+    assert!(!a.gather_outbound(now).0.is_empty());
+    sack.cumulative_tsn_ack = a.my_next_tsn.wrapping_sub(1);
+    a.handle_sack(&sack, now)?;
+    assert!(a.cwnd > 7000);
+    Ok(())
+}

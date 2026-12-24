@@ -7,6 +7,7 @@
   * Reduce DATA reassembly work and enforce negotiated inbound stream limits #91
   * Keep SACKs within the MTU by reporting the lowest gaps that fit #92
   * Keep probing a closed window when the first DATA in flight was received
+  * Do not raise cwnd with the SACK that ends Fast Recovery
 
 # 0.11.0
 
