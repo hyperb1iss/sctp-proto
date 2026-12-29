@@ -7,6 +7,11 @@
 //!
 //! When the last chunks of a flight are lost, nothing sent later can arrive. After two RTTs
 //! of silence the highest TSN is sent again. The SACK for that probe tells RACK about the rest.
+//!
+//! RFC 8985 sends one probe and leaves the rest to the RTO. Its lower bound is many round trips
+//! on a short path, and a full queue or a policer often drops the probe as well. So the probe is
+//! repeated until T3-rtx, each time after twice the wait, like the probe timeout of RFC 9002
+//! section 6.2. That ends with new DATA, whose acknowledgement tells RACK the same.
 
 use super::*;
 
@@ -102,6 +107,8 @@ pub(super) struct LossProbe {
     pub(super) due: bool,
     /// The last probe, until it is known whether that repaired a loss.
     last: Option<Probe>,
+    /// The TSN of the last probe. Its repetitions may be reported as duplicates later on.
+    last_tsn: Option<u32>,
     /// An RTT was measured, so there is a probe timeout.
     pub(super) rtt_measured: bool,
 }
@@ -110,18 +117,39 @@ impl LossProbe {
     pub(super) fn tsn(&self) -> Option<u32> {
         self.last.as_ref().map(|last| last.tsn)
     }
+
+    pub(super) fn last_tsn(&self) -> Option<u32> {
+        self.last_tsn
+    }
+
+    /// The probe nobody answered yet.
+    fn unanswered(&self) -> Option<&Probe> {
+        self.last.as_ref().filter(|last| last.acked.is_none())
+    }
 }
 
 #[derive(Debug)]
 struct Probe {
     tsn: u32,
-    sent: Instant,
-    /// How long before the probe this TSN was sent the previous time.
-    lead: Duration,
-    /// The previous time was the first, so its acknowledgement measures the RTT.
-    second: bool,
+    /// When this TSN was sent the last time before the probe.
+    before: Instant,
+    /// The acknowledgement for that time would measure the RTT.
+    measures_rtt: bool,
+    /// Each time the probe was sent. T3-rtx keeps this short.
+    sent: Vec<Instant>,
+    /// How many of those the peer reported as duplicates.
+    duplicates: usize,
     /// When the TSN was acknowledged.
     acked: Option<Instant>,
+}
+
+impl Probe {
+    /// If only the transmission before the probe was acknowledged so far, the report for each
+    /// probe follows by the time between the two. Without it, something was lost.
+    fn next_report(&self) -> Option<Instant> {
+        let sent = self.sent.get(self.duplicates)?;
+        Some(self.acked? + sent.saturating_duration_since(self.before))
+    }
 }
 
 /// Whether `a` was sent after `b`. Chunks sent at the same time left in TSN order.
@@ -217,7 +245,8 @@ impl Association {
         );
     }
 
-    /// Starts the probe timer after new DATA, a fast retransmission or an acknowledgement.
+    /// Starts the probe timer after new DATA, a fast retransmission, a probe or an
+    /// acknowledgement.
     ///
     /// RFC 8985 section 7.2 schedules no probe in Fast Recovery or with gaps, where TCP has
     /// other ways to repair a tail. Here a lost retransmission at the tail would wait for
@@ -225,32 +254,50 @@ impl Association {
     /// allowance for a delayed SACK unnecessary.
     pub(super) fn schedule_loss_probe(&mut self, now: Instant) {
         let timeout = Duration::from_millis(2 * self.rto_mgr.srtt).max(MIN_PROBE_TIMEOUT);
+        let t3 = self.timers.get(Timer::T3RTX);
+        if let Some(last) = self.loss_probe.unanswered() {
+            let wait = timeout.saturating_mul(1 << last.sent.len().min(16));
+            let at = self.loss_probe_candidate(now).and_then(|tsn| {
+                // A fast retransmission may have followed the probe.
+                let at = self.outbound_queue.get(tsn)?.since? + wait;
+                // T3-rtx is not postponed again, and has to leave time for the answer.
+                (at + timeout <= t3?).then_some(at)
+            });
+            self.timers.set(Timer::Probe, at);
+            return;
+        }
         let next = self.loss_probe_candidate(now).map(|_| now + timeout);
-        // If the last probe was not needed, the duplicate report for it follows the
-        // acknowledgement by about the time between the two transmissions.
-        let last = self.loss_probe.last.as_ref();
-        let verdict =
-            last.and_then(|last| Some(last.acked? + last.lead + self.reordering_window()));
+        let verdict = self.loss_probe_verdict();
         // Section 7.2: "if the time at which an RTO would fire [...] is sooner than the computed
         // time for the PTO, then the sender schedules a TLP to be sent at that RTO time".
-        let t3 = self.timers.get(Timer::T3RTX);
         let next = next.map(|at| t3.map_or(at, |t3| at.min(t3)));
         let at = next.max(verdict).filter(|at| t3.is_none_or(|t3| *at <= t3));
         self.timers.set(Timer::Probe, at);
     }
 
-    /// The highest outstanding TSN, unless another probe is in flight.
+    /// When the last probe counts as having repaired a loss, once its TSN was acknowledged.
+    pub(super) fn loss_probe_verdict(&self) -> Option<Instant> {
+        let last = self.loss_probe.last.as_ref()?;
+        Some(last.next_report()? + self.reordering_window())
+    }
+
+    /// The highest outstanding TSN. While nobody answered the last probe, that is only the same
+    /// one again. Repeating it after new DATA would keep that DATA from measuring the RTT (RFC
+    /// 9260 section 6.3.1 rule C5), and on a path that became slower, probes would never stop.
     ///
     /// RFC 8985 section 7.3 also waits for an RTT measurement since the last probe, so that
     /// probes cannot keep SRTT from following a slower path. After one repaired loss, the next
     /// small message would then go without a probe. Here a probe that was sent too early
     /// measures the RTT itself, see `judge_loss_probe`.
     pub(super) fn loss_probe_candidate(&self, now: Instant) -> Option<u32> {
-        let last = self.loss_probe.last.as_ref();
-        if last.is_some_and(|last| last.acked.is_none()) || !self.loss_probe.rtt_measured {
+        if !self.loss_probe.rtt_measured {
             return None;
         }
         let tsn = self.outbound_queue.highest_outstanding_tsn()?;
+        let last = self.loss_probe.unanswered();
+        if last.is_some_and(|last| last.tsn != tsn) {
+            return None;
+        }
         let c = self.outbound_queue.get(tsn)?;
         (!self.may_not_retransmit(c, now)).then_some(tsn)
     }
@@ -264,9 +311,12 @@ impl Association {
         if !core::mem::take(&mut self.loss_probe.due) {
             return raw_packets;
         }
-        let last = self.loss_probe.last.as_ref();
-        if last.is_some_and(|last| last.acked.is_some()) {
-            // No duplicate report came for the last one.
+        if let Some(verdict) = self.loss_probe_verdict() {
+            if now < verdict {
+                // The acknowledgement or a report only just came.
+                self.schedule_loss_probe(now);
+                return raw_packets;
+            }
             self.on_loss_repaired_by_probe(now);
         }
         let Some(tsn) = self.loss_probe_candidate(now) else {
@@ -275,13 +325,17 @@ impl Association {
         self.stats.inc_loss_probes();
 
         let c = self.outbound_queue.get_mut(tsn).unwrap();
-        self.loss_probe.last = Some(Probe {
+        let repeated = self.loss_probe.last.is_some();
+        let last = self.loss_probe.last.get_or_insert(Probe {
             tsn,
-            sent: now,
-            lead: now.saturating_duration_since(c.since.unwrap_or(now)),
-            second: c.nsent == 1,
+            before: c.since.unwrap_or(now),
+            measures_rtt: c.nsent == 1,
+            sent: vec![],
+            duplicates: 0,
             acked: None,
         });
+        last.sent.push(now);
+        self.loss_probe.last_tsn = Some(tsn);
         self.spurious_timeout.on_resend(c, self.my_next_tsn);
         // No TSN above this one is outstanding, so the others may still measure the RTT (RFC 9260
         // section 6.3.1 rule C5).
@@ -298,28 +352,36 @@ impl Association {
                 warn!("[{}] failed to serialize a loss probe", self.side);
             }
         }
-        self.timers.start(Timer::T3RTX, now, self.rto_mgr.get_rto());
+        if !repeated {
+            self.timers.start(Timer::T3RTX, now, self.rto_mgr.get_rto());
+        }
+        self.schedule_loss_probe(now);
         // T3-rtx would also have sent a lost FORWARD-TSN again (RFC 3758 section 3.5 rule A5).
         self.will_send_forward_tsn |= self.use_forward_tsn;
         raw_packets
     }
 
     /// RFC 8985 section 7.4.2: a duplicate report shows that the probe was not needed. If
-    /// later DATA is acknowledged without one, the probe repaired a loss.
+    /// later DATA is acknowledged without one, the probe repaired a loss. If it was repeated,
+    /// that takes a report for each time.
     pub(super) fn judge_loss_probe(&mut self, sack: &ChunkSelectiveAck, now: Instant) {
         let Some(last) = &mut self.loss_probe.last else {
             return;
         };
-        if sack.duplicate_tsn.contains(&last.tsn) {
-            // An acknowledgement before the duplicate arrived was for the first transmission,
-            // which was only late. So it is not ambiguous, unlike in RFC 9260 section 6.3.1
-            // rule C5, and measures the RTT.
-            if let (Some(acked), true) = (last.acked, last.second) {
-                let rtt = last.lead + acked.saturating_duration_since(last.sent);
+        let reports = sack.duplicate_tsn.iter().filter(|tsn| **tsn == last.tsn);
+        let reports = reports.count();
+        last.duplicates += reports;
+        // As the acknowledgement for the first transmission got lost, a later one took its place.
+        last.measures_rtt &= last.acked.is_some() || reports == 0;
+        if last.duplicates >= last.sent.len() {
+            // An acknowledgement before the duplicates arrived was for the transmission before
+            // the probe, which was only late. So it is not ambiguous, unlike in RFC 9260 section
+            // 6.3.1 rule C5, and measures the RTT.
+            if let (Some(acked), true) = (last.acked, last.measures_rtt) {
+                let rtt = acked.saturating_duration_since(last.before);
                 self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
             }
-            self.loss_probe.last = None;
-            self.delivery_reports.on_probe_judged(false);
+            self.end_loss_probe();
         } else if sna32gt(sack.cumulative_tsn_ack, last.tsn) {
             self.on_loss_repaired_by_probe(now);
         } else if last.acked.is_none() {
@@ -330,9 +392,17 @@ impl Association {
         }
     }
 
+    fn end_loss_probe(&mut self) {
+        let duplicates = self
+            .loss_probe
+            .last
+            .take()
+            .map_or(0, |last| last.duplicates as u32);
+        self.delivery_reports.on_probe_judged(duplicates);
+    }
+
     fn on_loss_repaired_by_probe(&mut self, now: Instant) {
-        self.loss_probe.last = None;
-        self.delivery_reports.on_probe_judged(true);
+        self.end_loss_probe();
         if !self.in_fast_recovery {
             self.reduce_cwnd(now);
         }
@@ -342,7 +412,6 @@ impl Association {
     pub(super) fn cancel_loss_probe(&mut self) {
         self.timers.stop(Timer::Probe);
         self.loss_probe.due = false;
-        self.loss_probe.last = None;
-        self.delivery_reports.on_probe_judged(true);
+        self.end_loss_probe();
     }
 }

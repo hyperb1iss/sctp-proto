@@ -845,6 +845,7 @@ impl Association {
                 self.loss_probe.due = true;
                 // The probe takes the place of this T3-rtx expiry, if there is one to send.
                 if self.timers.get(Timer::T3RTX) == due_at
+                    && self.loss_probe_verdict().is_none_or(|at| at <= now)
                     && self.loss_probe_candidate(now).is_some()
                 {
                     self.timers.start(Timer::T3RTX, now, self.rto_mgr.get_rto());
@@ -2790,7 +2791,7 @@ impl Association {
         }
 
         self.rack
-            .on_sack(d, self.loss_probe.tsn(), self.my_next_tsn);
+            .on_sack(d, self.loss_probe.last_tsn(), self.my_next_tsn);
         self.process_fast_retransmission(
             d.cumulative_tsn_ack,
             htna,

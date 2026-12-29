@@ -245,7 +245,6 @@ fn test_loss_probe_repairs_a_lost_tail_and_reduces_cwnd() -> Result<()> {
     let (at, sent) = probe(&mut a);
     assert_eq!((at, sent), (start + 2 * RTT, vec![vec![10]]));
     // The probe restarts T3-rtx, which stays the last resort.
-    assert_eq!(a.timers.get(Timer::Probe), None);
     let rto = Duration::from_millis(a.rto_mgr.get_rto());
     assert_eq!(a.timers.get(Timer::T3RTX), Some(at + rto));
 
@@ -305,17 +304,212 @@ fn test_loss_probe_repairs_a_lost_retransmission_at_the_tail() -> Result<()> {
     Ok(())
 }
 
-/// RFC 8985 section 7.3 condition 1.
+/// The wait doubles each time, and T3-rtx still expires when it would have after the first.
 #[test]
-fn test_only_one_loss_probe_is_in_flight() -> Result<()> {
+fn test_loss_probe_is_repeated_until_t3() -> Result<()> {
+    // The last one is only sent if two RTTs remain for the answer.
+    for (rto, waits) in [(2999, &[2, 4, 8][..]), (3000, &[2, 4, 8, 16])] {
+        let (mut a, mut now) = flight_with_measured_rtt(3)?;
+        a.rto_mgr.set_rto(rto, false);
+        let t3 = now + 2 * RTT + Duration::from_millis(rto);
+        for wait in waits {
+            assert_eq!(probe(&mut a), (now + *wait * RTT, vec![vec![4]]));
+            assert_eq!(a.timers.get(Timer::T3RTX), Some(t3));
+            now += *wait * RTT;
+        }
+        assert_eq!(a.timers.get(Timer::Probe), None);
+        assert_eq!(a.poll_timeout(), Some(t3));
+        a.handle_timeout(t3);
+        assert_eq!(a.stats.get_num_t3timeouts(), 1);
+    }
+    Ok(())
+}
+
+/// The wait starts at the last transmission, also when that was a fast retransmission.
+#[test]
+fn test_repeated_loss_probe_waits_for_a_later_retransmission() -> Result<()> {
+    let (mut a, _) = flight_with_measured_rtt(1)?;
+    let (at, _) = probe(&mut a);
+    a.outbound_queue.get_mut(2).unwrap().since = Some(at + RTT);
+    a.schedule_loss_probe(at + RTT);
+    assert_eq!(probe(&mut a), (at + 5 * RTT, vec![vec![2]]));
+    Ok(())
+}
+
+/// New DATA takes the place of the next probe, and measures the RTT of a path that became slower.
+#[test]
+fn test_new_data_ends_the_repetition_of_a_loss_probe() -> Result<()> {
     let (mut a, _) = flight_with_measured_rtt(3)?;
+    a.cwnd = 12_000;
     let (at, sent) = probe(&mut a);
     assert_eq!(sent, [[4]]);
-    // An RTT measurement alone does not allow another probe.
-    assert_eq!(write_and_send(&mut a, at), [[5]]);
-    a.handle_sack(&gap_sack(1, 4, 4), at + RTT)?;
-    assert!(a.loss_probe.rtt_measured);
+    assert!(a.timers.get(Timer::Probe).is_some());
+    let written = at + RTT;
+    assert_eq!(write_and_send(&mut a, written), [[5]]);
     assert_eq!(a.timers.get(Timer::Probe), None);
+
+    a.handle_sack(&gap_sack(1, 4, 4), written + 2 * RTT)?;
+    assert_eq!(a.rto_mgr.srtt, (7 * 100 + 200) / 8);
+    // RACK finds the others.
+    let lost_at = a.timers.get(Timer::Rack).unwrap_or(written + 2 * RTT);
+    a.handle_timeout(lost_at);
+    assert_eq!(sent_tsns(&mut a, lost_at), [[2], [3], [4]]);
+    assert_eq!(a.stats.get_num_t3timeouts(), 0);
+    Ok(())
+}
+
+/// The path became so much slower that several probes left before the first acknowledgement.
+/// Nothing was lost, and the original transmission measures the new RTT.
+#[test]
+fn test_repeated_loss_probes_that_were_not_needed() -> Result<()> {
+    let (mut a, start) = reports_on(1)?;
+    a.cwnd = 12_000;
+    let first_sent = start - RTT;
+    let slower = 9 * RTT;
+    let (first, _) = probe(&mut a);
+    let (second, _) = probe(&mut a);
+    assert_eq!((first, second), (start + 2 * RTT, start + 6 * RTT));
+
+    let mut sack = cumulative_sack(2);
+    a.handle_sack(&sack, first_sent + slower)?;
+    sack.duplicate_tsn = vec![2];
+    a.handle_sack(&sack, first + slower)?;
+    // The other one may still have repaired a loss.
+    assert_eq!((a.rto_mgr.srtt, a.poll_data_delivery()), (100, None));
+    a.handle_sack(&sack, second + slower)?;
+    assert_eq!(a.rto_mgr.srtt, (7 * 100 + 900) / 8);
+    let report = a.poll_data_delivery().expect("report");
+    assert_eq!(report.lost_transmissions, 0);
+    assert_eq!((a.cwnd, a.rack.window_quarters), (12_000, Some(1)));
+    Ok(())
+}
+
+/// The first of two probes repaired the loss, so the second is reported as a duplicate.
+#[test]
+fn test_repeated_loss_probe_that_repaired_a_loss() -> Result<()> {
+    let (mut a, start) = reports_on(1)?;
+    a.cwnd = 12_000;
+    let (first, _) = probe(&mut a);
+    let (second, _) = probe(&mut a);
+    let acked = second + RTT / 2;
+    let mut sack = cumulative_sack(2);
+    a.handle_sack(&sack, acked)?;
+    sack.duplicate_tsn = vec![2];
+    a.handle_sack(&sack, second + RTT)?;
+    assert_eq!((a.cwnd, a.poll_data_delivery()), (12_000, None));
+
+    // Until here, the other report could have followed.
+    let first_sent = start - RTT;
+    assert!(probe(&mut a).1.is_empty());
+    assert_eq!((a.cwnd, a.poll_data_delivery()), (12_000, None));
+    let (verdict, sent) = probe(&mut a);
+    assert_eq!(verdict, acked + (second - first_sent) + REORDERING_WINDOW);
+    assert!(sent.is_empty());
+    let report = a.poll_data_delivery().expect("report");
+    assert_eq!((report.last_sent, report.lost_transmissions), (second, 1));
+    assert_eq!((a.cwnd, a.rto_mgr.srtt), (6000, 100));
+    assert!(first < second);
+
+    // A late report shows no reordering.
+    a.handle_sack(&sack, verdict + RTT)?;
+    assert_eq!(a.rack.window_quarters, Some(1));
+    Ok(())
+}
+
+/// If the original had arrived, the report for the first probe would follow the acknowledgement
+/// as soon as if there had been no other. So the next message does not wait longer either.
+#[test]
+fn test_repeated_loss_probe_does_not_delay_the_next_one() -> Result<()> {
+    let (mut a, start) = reports_on(1)?;
+    a.cwnd = 12_000;
+    a.rto_mgr.set_rto(5000, false);
+    for _ in 0..4 {
+        assert_eq!(probe(&mut a).1, [[2]]);
+    }
+    let acked = start + 31 * RTT;
+    a.handle_sack(&cumulative_sack(2), acked)?;
+    assert_eq!(write_and_send(&mut a, acked), [[3]]);
+    assert_eq!(
+        probe(&mut a),
+        (acked + 3 * RTT + REORDERING_WINDOW, vec![vec![3]])
+    );
+    assert_eq!(a.cwnd, 6000);
+    let report = a.poll_data_delivery().expect("report");
+    assert_eq!(report.lost_transmissions, 4);
+    Ok(())
+}
+
+/// The acknowledgement for the original got lost. The one for the first probe reports that as a
+/// duplicate, so it would measure the wrong time.
+#[test]
+fn test_loss_probe_measures_no_rtt_after_a_lost_ack() -> Result<()> {
+    let (mut a, _) = reports_on(1)?;
+    a.cwnd = 12_000;
+    let (first, _) = probe(&mut a);
+    let (second, _) = probe(&mut a);
+    let mut sack = cumulative_sack(2);
+    sack.duplicate_tsn = vec![2];
+    a.handle_sack(&sack, first + 5 * RTT)?;
+    a.handle_sack(&sack, second + 5 * RTT)?;
+    assert_eq!((a.rto_mgr.srtt, a.cwnd), (100, 12_000));
+    let report = a.poll_data_delivery().expect("report");
+    assert_eq!(report.lost_transmissions, 0);
+    Ok(())
+}
+
+/// RFC 9260 section 6.2: a SACK may report a TSN once for each duplicate since the last one.
+#[test]
+fn test_one_sack_reports_a_repeated_loss_probe() -> Result<()> {
+    let (mut a, _) = reports_on(1)?;
+    a.cwnd = 12_000;
+    probe(&mut a);
+    let (second, _) = probe(&mut a);
+    let mut sack = cumulative_sack(2);
+    a.handle_sack(&sack, second + RTT)?;
+    sack.duplicate_tsn = vec![2, 2];
+    a.handle_sack(&sack, second + 2 * RTT)?;
+    let report = a.poll_data_delivery().expect("report");
+    assert_eq!((report.lost_transmissions, a.cwnd), (0, 12_000));
+    Ok(())
+}
+
+/// The acknowledgement arrives after the timer expired and before the next probe left.
+#[test]
+fn test_ack_just_before_a_repeated_loss_probe() -> Result<()> {
+    let (mut a, _) = reports_on(1)?;
+    a.cwnd = 12_000;
+    probe(&mut a);
+    let at = a.timers.get(Timer::Probe).expect("probe timer");
+    a.handle_timeout(at);
+    a.handle_sack(&cumulative_sack(2), at)?;
+    assert!(sent_tsns(&mut a, at).is_empty());
+    assert_eq!((a.cwnd, a.poll_data_delivery()), (12_000, None));
+    let verdict = at + 3 * RTT + REORDERING_WINDOW;
+    assert_eq!(a.timers.get(Timer::Probe), Some(verdict));
+    Ok(())
+}
+
+/// A report that arrives in the meantime postpones the verdict and the next probe, which was to
+/// take the place of T3-rtx. Then T3-rtx itself has to expire.
+#[test]
+fn test_t3_expires_when_the_verdict_was_postponed() -> Result<()> {
+    let (mut a, _) = flight_with_measured_rtt(1)?;
+    a.cwnd = 12_000;
+    probe(&mut a);
+    let (second, _) = probe(&mut a);
+    let acked = second + RTT;
+    let mut sack = cumulative_sack(2);
+    a.handle_sack(&sack, acked)?;
+    let t3 = acked + 3 * RTT + REORDERING_WINDOW;
+    a.timers.set(Timer::T3RTX, Some(t3));
+    assert_eq!(write_and_send(&mut a, acked), [[3]]);
+    assert_eq!(a.timers.get(Timer::Probe), Some(t3));
+
+    sack.duplicate_tsn = vec![2];
+    a.handle_sack(&sack, acked + RTT)?;
+    a.handle_timeout(t3);
+    assert_eq!(sent_tsns(&mut a, t3), [[3]]);
+    assert_eq!(a.stats.get_num_t3timeouts(), 1);
     Ok(())
 }
 
@@ -409,6 +603,7 @@ fn test_loss_probe_takes_the_place_of_an_earlier_t3() -> Result<()> {
 
     // Without an answer to the probe, T3-rtx is next.
     let t3 = t3 + Duration::from_millis(a.rto_mgr.get_rto());
+    assert_eq!(probe(&mut a).1, [[3]]);
     assert_eq!(a.timers.get(Timer::Probe), None);
     assert_eq!(a.poll_timeout(), Some(t3));
     a.handle_timeout(t3);

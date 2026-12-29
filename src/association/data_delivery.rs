@@ -67,11 +67,10 @@ impl DeliveryReports {
         }
     }
 
-    pub(super) fn on_probe_judged(&mut self, repaired_loss: bool) {
+    /// The peer reported `duplicates` transmissions of the probed chunk.
+    pub(super) fn on_probe_judged(&mut self, duplicates: u32) {
         if let Some(mut report) = self.held.take() {
-            if !repaired_loss {
-                report.lost_transmissions = report.lost_transmissions.saturating_sub(1);
-            }
+            report.lost_transmissions = report.lost_transmissions.saturating_sub(duplicates);
             self.ready.push_back(report);
         }
     }
